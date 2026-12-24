@@ -1,0 +1,584 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  BOSSES,
+  BOSS_DROP_RESOURCE_IDS,
+  actualPresetRateBp,
+  findBossDifficulty,
+  isBossCommonDropResource,
+  presetDropRateBp,
+  type BossDifficulty,
+} from '../../shared/boss.ts';
+import type { CatalogResponse, InventoryResponse, ResourceView } from '../../shared/types.ts';
+import type { BossStatsResponse } from '../../shared/boss.ts';
+import { api, errorMessage } from '../api.ts';
+import {
+  BOSS_GOALS_STORAGE_KEY,
+  BOSS_GOAL_STATUS_LABELS,
+  bossDifficultyLabel,
+  bossGoalAssociations,
+  computeBossGoalProgress,
+  newBossGoal,
+  readBossGoals,
+  writeBossGoals,
+  type BossDropGoal,
+} from '../bossGoals.ts';
+import { Icon } from '../icons.tsx';
+import { ResourceSelect } from './ResourceSelect.tsx';
+import { ResourceIcon } from './ResourceIcon.tsx';
+import { useToast } from '../ui.tsx';
+import { formatDateTime, formatDropRate, parseCountInput } from '../utils.ts';
+
+function formatNumber(value: number | null, maximumFractionDigits = 2): string {
+  if (value === null) return '—';
+  return value.toLocaleString('zh-CN', { maximumFractionDigits });
+}
+
+function formatRate(rate: number | null): string {
+  if (rate === null) return '—';
+  return `${(rate * 100).toLocaleString('zh-CN', { maximumFractionDigits: 4 })}%`;
+}
+
+function historyValue(value: number | null): string {
+  return value === null ? '自动' : `手动 ${value}`;
+}
+
+export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
+  const toast = useToast();
+  const hidden = useMemo(
+    () => new Set(catalog.settings.hiddenResourceIds),
+    [catalog.settings.hiddenResourceIds],
+  );
+  const resourceMap = useMemo(
+    () => new Map(catalog.resources.map((resource) => [resource.id, resource])),
+    [catalog.resources],
+  );
+  const dropResources = useMemo(
+    () =>
+      BOSS_DROP_RESOURCE_IDS.map((id) => resourceMap.get(id))
+        .filter(
+          (resource): resource is NonNullable<typeof resource> =>
+            Boolean(resource) && !hidden.has(resource!.id),
+        ),
+    [resourceMap, hidden],
+  );
+  const initialResourceId = dropResources[0]?.id ?? '';
+  const initialAssociation = bossGoalAssociations(initialResourceId)[0];
+  const [goals, setGoals] = useState<BossDropGoal[]>(readBossGoals);
+  const [inventory, setInventory] = useState<InventoryResponse | null>(null);
+  const [bossStats, setBossStats] = useState<BossStatsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [resourceId, setResourceId] = useState(initialResourceId);
+  const [bossId, setBossId] = useState(
+    initialAssociation?.bossId ?? BOSSES[0]!.id,
+  );
+  const [difficulty, setDifficulty] = useState<BossDifficulty>(
+    initialAssociation?.difficulty ?? BOSSES[0]!.difficulties[0]!.id,
+  );
+  const [targetInput, setTargetInput] = useState('');
+  const [ticketOverrideInput, setTicketOverrideInput] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [nextInventory, nextBossStats] = await Promise.all([
+        api<InventoryResponse>('/api/inventory'),
+        api<BossStatsResponse>('/api/boss/stats'),
+      ]);
+      setInventory(nextInventory);
+      setBossStats(nextBossStats);
+      setError(null);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    const reload = () => {
+      setGoals(readBossGoals());
+      void load();
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === BOSS_GOALS_STORAGE_KEY || event.key === null) {
+        setGoals(readBossGoals());
+      }
+    };
+    const onGoals = () => setGoals(readBossGoals());
+    const onInventory = () => void load();
+    window.addEventListener('focus', reload);
+    window.addEventListener('quanah-craze:inventory-change', onInventory);
+    window.addEventListener('quanah-craze:boss-change', reload);
+    window.addEventListener('quanah-craze:boss-goals-change', onGoals);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('focus', reload);
+      window.removeEventListener('quanah-craze:inventory-change', onInventory);
+      window.removeEventListener('quanah-craze:boss-change', reload);
+      window.removeEventListener('quanah-craze:boss-goals-change', onGoals);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [load]);
+
+  const activeLoadout =
+    catalog.loadouts.find(
+      (loadout) => loadout.slot === catalog.settings.activeLoadoutSlot,
+    ) ?? null;
+  const loadoutBonusBp = activeLoadout?.dropRateBp ?? null;
+  const selectedBoss = BOSSES.find((boss) => boss.id === bossId) ?? BOSSES[0]!;
+  const selectedDifficulty =
+    selectedBoss.difficulties.find((item) => item.id === difficulty) ??
+    selectedBoss.difficulties[0]!;
+  const presetTickets = selectedDifficulty.ticketsPerClear;
+  const ticketName =
+    selectedDifficulty.ticketResourceId === 'gold-ticket' ? '金票' : '银票';
+  const associations = bossGoalAssociations(resourceId);
+  const previewBaseRateBp = presetDropRateBp(
+    bossId,
+    difficulty,
+    resourceId,
+  );
+  const previewRateBp =
+    previewBaseRateBp === null
+      ? null
+      : actualPresetRateBp(previewBaseRateBp, loadoutBonusBp);
+  const associationOptions = useMemo<ResourceView[]>(() => {
+    const resource = resourceMap.get(resourceId);
+    if (!resource) return [];
+    const presetKeys = new Set(
+      associations.map((item) => `${item.bossId}|${item.difficulty}`),
+    );
+    const all = BOSSES.flatMap((boss) =>
+      boss.difficulties.map((item) => ({
+        key: `${boss.id}|${item.id}`,
+        label: `${boss.name} · ${item.name}`,
+        preset: presetKeys.has(`${boss.id}|${item.id}`),
+      })),
+    );
+    return [...all]
+      .sort((a, b) => Number(b.preset) - Number(a.preset))
+      .map((item) => ({
+        ...resource,
+        id: item.key,
+        name: `${item.label}${item.preset ? '（预设）' : ''}`,
+      }));
+  }, [resourceId, resourceMap, associations]);
+
+  const progresses = useMemo(
+    () =>
+      goals
+        .filter((goal) => resourceMap.has(goal.resourceId) && !hidden.has(goal.resourceId))
+        .map((goal) =>
+          computeBossGoalProgress(goal, {
+            resource: resourceMap.get(goal.resourceId) ?? null,
+            inventory,
+            bossStats,
+            loadoutDropRateBp: loadoutBonusBp,
+          }),
+        )
+        .sort(
+          (a, b) =>
+            Number(a.goal.completed) - Number(b.goal.completed) ||
+            a.goal.createdAt.localeCompare(b.goal.createdAt),
+        ),
+    [goals, resourceMap, hidden, inventory, bossStats, loadoutBonusBp],
+  );
+
+  useEffect(() => {
+    if (!inventory) return;
+    const achieved = progresses.filter(
+      (progress) => !progress.goal.completed && progress.remaining === 0,
+    );
+    if (achieved.length === 0) return;
+    const now = new Date().toISOString();
+    const ids = new Set(achieved.map((progress) => progress.goal.id));
+    const next = goals.map((goal) =>
+      ids.has(goal.id)
+        ? { ...goal, completed: true, completedAt: now, updatedAt: now }
+        : goal,
+    );
+    setGoals(next);
+    writeBossGoals(next);
+  }, [progresses, goals, inventory]);
+
+  function resetForm() {
+    setEditingId(null);
+    setTargetInput('');
+    setTicketOverrideInput('');
+    setFormError(null);
+    setResourceId(initialResourceId);
+    setBossId(initialAssociation?.bossId ?? BOSSES[0]!.id);
+    setDifficulty(initialAssociation?.difficulty ?? BOSSES[0]!.difficulties[0]!.id);
+  }
+
+  function changeResource(nextId: string) {
+    setResourceId(nextId);
+    const first = bossGoalAssociations(nextId)[0];
+    if (first) {
+      setBossId(first.bossId);
+      setDifficulty(first.difficulty);
+    }
+    setTicketOverrideInput('');
+  }
+
+  function submitGoal(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setFormError(null);
+    if (!resourceId) {
+      setFormError('请选择 BOSS 掉落物。');
+      return;
+    }
+    const association = findBossDifficulty(bossId, difficulty);
+    if (!association) {
+      setFormError('请选择有效的 BOSS 与难度。');
+      return;
+    }
+    const targetQuantity = parseCountInput(targetInput);
+    if (targetQuantity === null || targetQuantity < 1) {
+      setFormError('目标数量必须是大于 0 的整数。');
+      return;
+    }
+    let ticketPerClearOverride: number | null = null;
+    if (ticketOverrideInput.trim() !== '') {
+      ticketPerClearOverride = parseCountInput(ticketOverrideInput);
+      if (ticketPerClearOverride === null) {
+        setFormError('每次通关门票消耗修正必须是非负整数；留空使用自动规则。');
+        return;
+      }
+    }
+    const duplicate = goals.some(
+      (goal) =>
+        goal.id !== editingId &&
+        !goal.completed &&
+        goal.resourceId === resourceId &&
+        goal.bossId === bossId &&
+        goal.difficulty === difficulty,
+    );
+    if (duplicate) {
+      setFormError('这个 BOSS+难度+物品已有进行中的获取目标，请编辑原目标。');
+      return;
+    }
+    const now = new Date().toISOString();
+    if (editingId) {
+      const previous = goals.find((goal) => goal.id === editingId);
+      if (!previous) return;
+      const overrideChanged =
+        previous.ticketPerClearOverride !== ticketPerClearOverride;
+      const next = goals.map((goal) =>
+        goal.id === editingId
+          ? {
+              ...goal,
+              resourceId,
+              bossId,
+              difficulty,
+              targetQuantity,
+              ticketPerClearOverride,
+              ticketHistory: overrideChanged
+                ? [
+                    ...goal.ticketHistory,
+                    {
+                      changedAt: now,
+                      from: previous.ticketPerClearOverride,
+                      to: ticketPerClearOverride,
+                    },
+                  ]
+                : goal.ticketHistory,
+              completed: false,
+              completedAt: null,
+              updatedAt: now,
+            }
+          : goal,
+      );
+      setGoals(next);
+      writeBossGoals(next);
+      toast('BOSS 获取目标已更新。');
+    } else {
+      const created = newBossGoal(
+        {
+          resourceId,
+          bossId,
+          difficulty,
+          targetQuantity,
+          ticketPerClearOverride,
+        },
+        now,
+      );
+      const next = [...goals, created];
+      setGoals(next);
+      writeBossGoals(next);
+      toast('BOSS 获取目标已添加。');
+    }
+    resetForm();
+  }
+
+  function beginEdit(goal: BossDropGoal) {
+    setEditingId(goal.id);
+    setResourceId(goal.resourceId);
+    setBossId(goal.bossId);
+    setDifficulty(goal.difficulty);
+    setTargetInput(String(goal.targetQuantity));
+    setTicketOverrideInput(
+      goal.ticketPerClearOverride === null
+        ? ''
+        : String(goal.ticketPerClearOverride),
+    );
+    setFormError(null);
+    document.querySelector('.boss-goal-form-card')?.scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function removeGoal(goal: BossDropGoal) {
+    const name = resourceMap.get(goal.resourceId)?.name ?? '该物品';
+    if (!window.confirm(`删除“${name}”的 BOSS 获取目标吗？已确认的 BOSS 记录不会删除。`)) return;
+    const next = goals.filter((item) => item.id !== goal.id);
+    setGoals(next);
+    writeBossGoals(next);
+    if (editingId === goal.id) resetForm();
+    toast('BOSS 获取目标已删除。');
+  }
+
+  return (
+    <section className="boss-goals-section">
+      <div className="section-heading">
+        <div>
+          <div className="eyebrow">BOSS ITEM TARGETS</div>
+          <h2>BOSS 物品获取目标</h2>
+        </div>
+        <a className="button button-quiet" href="#/boss">
+          <Icon name="shield" size={16} /> 去 BOSS 统计记录
+        </a>
+      </div>
+      <form className="card boss-goal-form-card" onSubmit={submitGoal}>
+        <p className="boss-goal-form-lead">
+          选择 BOSS 掉落物、关联 BOSS 与难度、填写目标数量。当前已有数量只读来自「现有资源」；
+          默认每次门票消耗取 BOSS 规则，可手动修正并保留修改记录。理论估算只作为参考，已确认记录足够时会优先展示历史实际效率。
+        </p>
+        <div className="boss-goal-form-grid">
+          <div className="field-block">
+            <span className="field-label">BOSS 掉落物</span>
+            <ResourceSelect
+              resources={dropResources}
+              value={resourceId}
+              onChange={changeResource}
+              ariaLabel="BOSS获取目标物品"
+            />
+          </div>
+          <div className="field-block boss-goal-association-field">
+            <span className="field-label">关联 BOSS + 难度</span>
+            <ResourceSelect
+              resources={associationOptions}
+              value={`${bossId}|${difficulty}`}
+              onChange={(value) => {
+                const [nextBossId, nextDifficulty] = value.split('|');
+                if (nextBossId && nextDifficulty && findBossDifficulty(nextBossId, nextDifficulty)) {
+                  setBossId(nextBossId);
+                  setDifficulty(nextDifficulty as BossDifficulty);
+                }
+              }}
+              ariaLabel="BOSS获取目标关联"
+              showIcon={false}
+            />
+          </div>
+          <label className="field-block">
+            <span className="field-label">目标数量</span>
+            <input
+              aria-label="BOSS获取目标数量"
+              inputMode="numeric"
+              placeholder="例如 1 或 3"
+              value={targetInput}
+              onChange={(event) => setTargetInput(event.target.value)}
+            />
+          </label>
+          <label className="field-block">
+            <span className="field-label">
+              每次通关门票消耗修正 <small>留空自动 = {presetTickets} {ticketName}</small>
+            </span>
+            <input
+              aria-label="BOSS目标每次通关门票消耗修正"
+              inputMode="numeric"
+              placeholder={`自动 ${presetTickets}`}
+              value={ticketOverrideInput}
+              onChange={(event) => setTicketOverrideInput(event.target.value)}
+            />
+          </label>
+        </div>
+        <div className="boss-goal-association-note">
+          {isBossCommonDropResource(resourceId) ? (
+            <>该物品为全 BOSS 通用掉落，默认可在任意 BOSS 与难度中带出；请选择用于估算的 BOSS 与难度。未明确掉率时显示未知/待补充，可用已确认记录做历史估算。</>
+          ) : associations.length > 0 ? (
+            <>预设关联：{associations.map((item) => `${item.bossName}·${item.difficultyName}`).join('、')}。默认已选择第一个，也可以手动指定其他 BOSS 与难度。</>
+          ) : (
+            <>该物品没有预设关联，请手动指定 BOSS 与难度；未知掉率仍可记录实际通过次数和门票。</>
+          )}
+          {' '}当前激活装备方案 {activeLoadout?.name ?? '—'} 的掉率加成：{formatDropRate(loadoutBonusBp)}。
+        </div>
+        <div className="boss-goal-formula-preview">
+          {previewBaseRateBp === null ? (
+            <>所选物品在 {selectedBoss.name} · {selectedDifficulty.name} 的掉率未知/待补充，暂无法理论估算；仍可记录实际通过次数。</>
+          ) : (
+            <>
+              实时折算：基础掉率 {formatDropRate(previewBaseRateBp)} × (1 + {formatDropRate(loadoutBonusBp ?? 0)}/100)
+              {' = '}实际掉率 {formatDropRate(previewRateBp)}；默认每次通关 {presetTickets} {ticketName}。
+            </>
+          )}
+        </div>
+        {formError && <div className="inline-error" role="alert">{formError}</div>}
+        <div className="boss-goal-form-actions">
+          <button className="button button-primary" type="submit">
+            <Icon name="target" size={16} />
+            {editingId ? '保存 BOSS 目标' : '添加 BOSS 获取目标'}
+          </button>
+          {editingId && (
+            <button type="button" className="button button-quiet" onClick={resetForm}>
+              取消编辑
+            </button>
+          )}
+        </div>
+      </form>
+      {error && <div className="inline-error" role="alert">{error}</div>}
+      {loading && progresses.length === 0 ? (
+        <div className="empty-inline">正在读取 BOSS 统计与现有资源…</div>
+      ) : progresses.length === 0 ? (
+        <div className="card boss-goal-empty">还没有 BOSS 物品获取目标。</div>
+      ) : (
+        <div className="boss-goal-list">
+          {progresses.map((progress) => {
+            const { goal, resource } = progress;
+            const boss = BOSSES.find((item) => item.id === goal.bossId);
+            const baseRate = progress.baseRateBp;
+            const bonusRateText =
+              progress.loadoutDropRateBp === null
+                ? '0%'
+                : formatDropRate(progress.loadoutDropRateBp);
+            const calculatedRateText = formatDropRate(progress.calculatedRateBp);
+            const ticketNameForGoal =
+              progress.ticketResourceName ?? '门票';
+            const costText =
+              progress.ticketsPerClear === null
+                ? '每次门票未知'
+                : `${progress.ticketsPerClear} ${ticketNameForGoal}/次`;
+            return (
+              <article className={`card boss-goal-card status-${progress.status}`} key={goal.id}>
+                <div className="boss-goal-card-head">
+                  <div className="boss-goal-title">
+                    {resource && <ResourceIcon resource={resource} size={38} />}
+                    <div>
+                      <h3>{resource?.name ?? goal.resourceId}</h3>
+                      <p>
+                        {boss?.name ?? goal.bossId} · {bossDifficultyLabel(goal.difficulty)}
+                        {' · '}目标 {progress.goal.targetQuantity}
+                      </p>
+                    </div>
+                  </div>
+                  <span className={`boss-goal-status status-${progress.status}`}>
+                    {BOSS_GOAL_STATUS_LABELS[progress.status]}
+                  </span>
+                </div>
+                <div className="boss-goal-numbers">
+                  <div>
+                    <span>当前已有（现有资源）</span>
+                    <strong>{formatNumber(progress.current, 0)}</strong>
+                    {!progress.inventoryRecorded && (
+                      <small className="goal-missing">
+                        现有资源未录入，已按 0 计算 <a href="#/inventory">去更新</a>
+                      </small>
+                    )}
+                  </div>
+                  <div><span>目标数量</span><strong>{formatNumber(goal.targetQuantity, 0)}</strong></div>
+                  <div><span>剩余数量</span><strong>{formatNumber(progress.remaining, 0)}</strong></div>
+                  <div>
+                    <span>已实际通过次数</span>
+                    <strong>{progress.actualClears}</strong>
+                    <small>金票 {progress.actualGoldTickets} · 银票 {progress.actualSilverTickets}</small>
+                  </div>
+                </div>
+                <div className="boss-goal-ticket">
+                  <span>每次通关门票：{costText}</span>
+                  <small>
+                    自动规则 {progress.defaultTicketsPerClear ?? '—'} {ticketNameForGoal}
+                    {progress.ticketManual
+                      ? ` · 手动修正 ${goal.ticketPerClearOverride} ${ticketNameForGoal}/次`
+                      : ' · 当前使用自动规则'}
+                  </small>
+                  {goal.ticketHistory.length > 0 && (
+                    <details className="boss-goal-ticket-history">
+                      <summary>门票修正记录 {goal.ticketHistory.length} 条</summary>
+                      <ul>
+                        {goal.ticketHistory.map((item, index) => (
+                          <li key={`${item.changedAt}-${index}`}>
+                            {formatDateTime(item.changedAt)}：{historyValue(item.from)} → {historyValue(item.to)}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </div>
+                <div className="boss-goal-actual">
+                  <strong>实际统计：</strong>
+                  {progress.recordedDropClears === 0
+                    ? '样本不足，暂无实际掉率'
+                    : `已记录 ${progress.recordedDropClears} 次 · 至少1件 ${formatRate(progress.actualAtLeastOneRate)} · 平均每局 ${formatNumber(progress.actualExpectedQuantity, 4)} 件`}
+                  {' · '}当前方案掉率加成 {formatDropRate(progress.loadoutDropRateBp)}
+                </div>
+                <div className="boss-goal-estimate">
+                  <div>
+                    <strong>理论估算：</strong>
+                    {progress.baseRateBp === null
+                      ? '掉率未知/待补充，暂无法理论估算'
+                      : progress.status === 'achieved'
+                        ? '已达成目标，停止估算'
+                        : <>
+                            基础掉率 {formatDropRate(baseRate)} × (1 + {bonusRateText}/100) = 实际掉率 {calculatedRateText}；
+                            预计通关 {formatNumber(progress.theoryClears, 2)} 次；
+                            预计门票 {formatNumber(progress.theoryTickets, 2)} {ticketNameForGoal}。
+                          </>}
+                  </div>
+                  {progress.status !== 'achieved' && (
+                    <div>
+                      <strong>
+                        {progress.estimateSource === 'history'
+                          ? '历史实际估算（优先）：'
+                          : '动态估算：'}
+                      </strong>
+                      {progress.estimateSource === 'history'
+                        ? <>剩余 {progress.remaining} ÷ 历史至少1件 {formatRate(progress.actualAtLeastOneRate)} = {formatNumber(progress.historyAtLeastClears, 2)} 次、{formatNumber(progress.historyAtLeastClears === null ? null : progress.historyAtLeastClears * (progress.ticketsPerClear ?? 0), 2)} {ticketNameForGoal}；
+                            按历史平均每局产出另算 {formatNumber(progress.historyExpectedClears, 2)} 次。
+                          </>
+                        : progress.estimateSource === 'theory'
+                          ? `无已确认掉落样本；当前仅采用理论估算，预计通关 ${formatNumber(progress.estimatedClears, 2)} 次、预计门票 ${formatNumber(progress.estimatedTickets, 2)} ${ticketNameForGoal}。`
+                          : progress.estimateSource === 'unknown'
+                            ? '掉率未知/待补充，暂无法估算。实际通过次数仍会继续累计。'
+                            : progress.estimateSource === 'zero-rate'
+                              ? '掉率或历史实际为 0%，暂无法估算。'
+                              : '已达成目标，停止估算。'}
+                    </div>
+                  )}
+                  {progress.status === 'insufficient_samples' && progress.baseRateBp !== null && (
+                    <div className="boss-goal-sample-warning">样本不足，暂无法用历史实际掉率估算；上方理论仅供参考。</div>
+                  )}
+                </div>
+                <div className="boss-goal-actions">
+                  <button type="button" className="button button-quiet" onClick={() => beginEdit(goal)}>
+                    编辑目标
+                  </button>
+                  <button type="button" className="button button-quiet" onClick={() => removeGoal(goal)}>
+                    删除目标
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+      <p className="goal-footnote">
+        BOSS 获取目标只统计该关联 BOSS+难度下已确认的记录；待确认、已放弃和未确认不计。
+        目标达成后会标记“已达成”并停止估算。门票修正记录保存在本机浏览器，目标与现有资源、BOSS 统计自动联动。
+      </p>
+    </section>
+  );
+}

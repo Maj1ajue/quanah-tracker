@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Quanah Tracker · Q区资源记录台</title>
+    <meta
+      name="description"
+      content="Quanah Tracker 是面向 GMS Quanah World 的本地记录工具：刷怪、爬塔、BOSS 掉率、现有资源、囤货目标与装备强化，全程只在本机运行。"
+    />
+    <meta name="theme-color" content="#173e34" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Quanah Tracker · Q区资源记录台" />
+    <meta
+      property="og:description"
+      content="把每一局，算清楚。只在本机运行的 GMS Quanah 资源记录工具。"
+    />
+    <meta property="og:image" content="https://maj1ajue.github.io/quanah-tracker/screenshots/home.png" />
+    <meta property="og:url" content="https://maj1ajue.github.io/quanah-tracker/" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./site.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+    <header class="site-header">
+      <a class="brand" href="./" aria-label="Quanah Tracker 首页">
+        <img src="./favicon.svg" width="42" height="42" alt="" />
+        <span>
+          <strong>Quanah Tracker</strong>
+          <small>Q区资源记录台</small>
+        </span>
+      </a>
+      <nav aria-label="页头导航">
+        <a href="#features">功能</a>
+        <a href="#download">下载</a>
+        <a href="#screens">界面</a>
+        <a class="nav-github" href="https://github.com/Maj1ajue/quanah-tracker" rel="noopener">GitHub ↗</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <p class="eyebrow">GMS QUANAH WORLD · LOCAL RUN LEDGER</p>
+          <h1 id="hero-title">把每一局，<br /><em>算清楚。</em></h1>
+          <p class="lead">
+            为冒险岛国际服 Q 区玩家准备的本机记录工具。刷怪补录、爬塔计时、BOSS 掉率、
+            现有资源、囤货目标、装备强化和均产统计，都在你自己的电脑上完成。
+          </p>
+          <div class="hero-actions">
+            <a
+              class="button button-primary"
+              href="https://github.com/Maj1ajue/quanah-tracker/releases/latest/download/QuanahTracker-1.4.0-win-x64.zip"
+            >
+              下载 Windows x64 版
+              <span>v1.4.0 · 43.9 MiB</span>
+            </a>
+            <a class="button button-quiet" href="https://github.com/Maj1ajue/quanah-tracker/releases">
+              查看 Release
+            </a>
+          </div>
+          <ul class="trust-list" aria-label="运行特点">
+            <li>本地 Node 服务</li>
+            <li>127.0.0.1 only</li>
+            <li>无需安装</li>
+            <li>MIT License</li>
+          </ul>
+        </div>
+        <div class="hero-art">
+          <div class="hero-frame">
+            <img
+              src="./screenshots/home.png"
+              width="1440"
+              height="1527"
+              alt="Quanah Tracker 计时工作台：记录一局刷怪或爬塔的用时、击杀、掉落与均产。"
+            />
+          </div>
+          <span class="hero-stamp">HOME · 计时工作台</span>
+        </div>
+      </section>
+
+      <section class="feature-band" id="features" aria-labelledby="features-title">
+        <div class="section-heading light">
+          <p class="eyebrow">ONE LOCAL LEDGER</p>
+          <h2 id="features-title">把每一次冒险，<br />记成本地账本。</h2>
+          <p>
+            手动录入，确认后入账。没有账号体系，没有云端同步，也没有对游戏的自动操作。
+          </p>
+        </div>
+        <div class="feature-grid">
+          <article>
+            <span class="feature-number">01</span>
+            <h3>刷怪与爬塔</h3>
+            <p>刷怪后补录掉落，爬塔随时开始计时。每局保存用时、场景、模式与装备方案快照。</p>
+          </article>
+          <article>
+            <span class="feature-number">02</span>
+            <h3>BOSS 掉率</h3>
+            <p>门票、实际扣减、掉率统计与修正删除。待确认和已确认记录分开，不污染历史统计。</p>
+          </article>
+          <article>
+            <span class="feature-number">03</span>
+            <h3>资源总有账</h3>
+            <p>现有资源、总获取、总消耗与当前剩余一一对照，可按 BOSS、日期、装备和类型筛选。</p>
+          </article>
+          <article>
+            <span class="feature-number">04</span>
+            <h3>装备强化消耗</h3>
+            <p>按区间反推 Q币消耗，支持修正、删除回滚与全息装备，差值和库存同步更新。</p>
+          </article>
+          <article>
+            <span class="feature-number">05</span>
+            <h3>经验截图识别</h3>
+            <p>离线 Tesseract OCR 读取经验条截图，再对照截图填写确认；模型随包携带，不上传图片。</p>
+          </article>
+          <article>
+            <span class="feature-number">06</span>
+            <h3>数据由你保管</h3>
+            <p>SQLite 数据库、自动备份和完整备份恢复都在本机。关闭服务不会丢失已保存的记录。</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="download-band" id="download" aria-labelledby="download-title">
+        <div class="download-copy">
+          <p class="eyebrow">WINDOWS 10 / 11 · X64</p>
+          <h2 id="download-title">下载、完整解压、双击。</h2>
+          <p class="lead">
+            完整 ZIP 约 43.9 MiB，自带 Node 运行时、离线 OCR 模型和全部依赖。不需要另装
+            Node、Python 或运行库。
+          </p>
+          <div class="hero-actions">
+            <a
+              class="button button-primary"
+              href="https://github.com/Maj1ajue/quanah-tracker/releases/latest/download/QuanahTracker-1.4.0-win-x64.zip"
+            >
+              下载 QuanahTracker-1.4.0-win-x64.zip
+            </a>
+            <a class="button button-quiet" href="https://github.com/Maj1ajue/quanah-tracker/releases">
+              Release 与校验文件
+            </a>
+          </div>
+          <p class="checksum">
+            SHA-256 ·
+            <code>A0D889AE7D473EDC532D327A9BCC788B0AA7D21F9D90430CB945D0DA98697F8F</code>
+          </p>
+        </div>
+        <ol class="steps">
+          <li>
+            <span>01</span>
+            <div>
+              <strong>下载完整 ZIP</strong>
+              <p>从上方按钮或 Release 页面下载，不要只保存启动脚本。</p>
+            </div>
+          </li>
+          <li>
+            <span>02</span>
+            <div>
+              <strong>先完整解压</strong>
+              <p>解压到真实文件夹后，确认启动脚本、<code>dist</code>、<code>runtime</code> 同级。</p>
+            </div>
+          </li>
+          <li>
+            <span>03</span>
+            <div>
+              <strong>双击启动脚本</strong>
+              <p>运行 <code>启动QuanahTracker.cmd</code>，浏览器会打开本机页面。</p>
+            </div>
+          </li>
+          <li>
+            <span>04</span>
+            <div>
+              <strong>开始记录</strong>
+              <p>首次启动自动创建空数据目录，数据默认保存在 <code>%LocalAppData%\GMSRQ</code>。</p>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <div class="callout" role="note">
+        <strong>不要在压缩包预览窗口中直接运行启动脚本。</strong>
+        <p>
+          那样 Windows 只会临时释放 <code>.cmd</code>，同级找不到 <code>runtime\node.exe</code>。
+          请先完整解压 ZIP，再从解压后的文件夹双击脚本。中文、空格或带“副本”的目录都可以使用。
+        </p>
+      </div>
+
+      <section class="screens" id="screens" aria-labelledby="screens-title">
+        <div class="section-heading">
+          <p class="eyebrow">INTERFACE NOTES</p>
+          <h2 id="screens-title">米白、墨绿与金棕。</h2>
+          <p>从输入到统计保持同一套清爽、可读的像素冒险风界面。</p>
+        </div>
+        <div class="screen-grid">
+          <figure>
+            <img src="./screenshots/stats.png" loading="lazy" alt="Quanah Tracker 数据统计页面" />
+            <figcaption><strong>数据统计</strong><span>分组趋势、均产与 CSV</span></figcaption>
+          </figure>
+          <figure>
+            <img src="./screenshots/goals.png" loading="lazy" alt="Quanah Tracker 囤货目标页面" />
+            <figcaption><strong>囤货目标</strong><span>读取现有资源与历史效率</span></figcaption>
+          </figure>
+          <figure>
+            <img src="./screenshots/settings.png" loading="lazy" alt="Quanah Tracker 设置与备份页面" />
+            <figcaption><strong>设置与备份</strong><span>版本、更新、备份与显示管理</span></figcaption>
+          </figure>
+        </div>
+        <p class="more-screens">
+          更多界面截图：
+          <a href="https://github.com/Maj1ajue/quanah-tracker/tree/main/docs/screenshots">docs/screenshots</a>
+        </p>
+      </section>
+
+      <section class="boundary" aria-labelledby="boundary-title">
+        <div class="boundary-copy">
+          <p class="eyebrow">LOCAL FIRST · MANUAL ONLY</p>
+          <h2 id="boundary-title">这是本机账本，<br />不是游戏外挂。</h2>
+          <p>
+            Quanah Tracker 不登录游戏账号、不读取游戏内存、不拦截封包、不模拟键鼠、
+            不安装全局钩子、不自动操作游戏，也不上传你的数据。
+          </p>
+          <p>
+            所有物品数量与经验来自手动录入；经验 OCR 只是本机辅助，最终仍由你对照截图确认。
+            请把工具放在游戏目录之外，不要与游戏注入工具、封包工具混用。
+          </p>
+        </div>
+        <ul class="boundary-list">
+          <li><strong>127.0.0.1</strong><span>服务只监听本机回环地址</span></li>
+          <li><strong>0</strong><span>云端账号、同步或遥测依赖</span></li>
+          <li><strong>本地</strong><span>SQLite 数据与自动备份</span></li>
+          <li><strong>MIT</strong><span>开源许可，可在仓库查看源码</span></li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div>
+        <strong>Quanah Tracker</strong>
+        <span>Q区资源记录台 · v1.4.0 · GMS Quanah World</span>
+      </div>
+      <nav aria-label="页脚导航">
+        <a href="https://github.com/Maj1ajue/quanah-tracker">源码仓库</a>
+        <a href="https://github.com/Maj1ajue/quanah-tracker/releases">Releases</a>
+        <a href="https://github.com/Maj1ajue/quanah-tracker#readme">完整 README</a>
+        <a href="https://github.com/Maj1ajue/quanah-tracker/blob/main/LICENSE">MIT License</a>
+      </nav>
+      <p>
+        非官方粉丝工具，与 Nexon、冒险岛（MapleStory）官方及 GMS Quanah World 运营方无隶属、
+        授权或合作关系。游戏名称、物品图标及其他素材版权归原权利方所有。
+      </p>
+    </footer>
+  </body>
+</html>
