@@ -1,9 +1,9 @@
 import {
   BOSSES,
   BOSS_DIFFICULTY_LABELS,
-  actualPresetRateBp,
+  BOSS_DIFFICULTY_IDS,
+  bossDefaultDrops,
   findBossDifficulty,
-  presetDropRateBp,
   type BossDifficulty,
   type BossStatsResponse,
 } from '../shared/boss.ts';
@@ -42,7 +42,7 @@ function isBossGoal(value: unknown): value is BossDropGoal {
     goal.resourceId.length > 0 &&
     typeof goal.bossId === 'string' &&
     goal.bossId.length > 0 &&
-    ['hard', 'chaos', 'extreme'].includes(String(goal.difficulty)) &&
+    (BOSS_DIFFICULTY_IDS as readonly string[]).includes(String(goal.difficulty)) &&
     typeof goal.targetQuantity === 'number' &&
     Number.isSafeInteger(goal.targetQuantity) &&
     goal.targetQuantity >= 1 &&
@@ -132,7 +132,7 @@ export function bossGoalAssociations(resourceId: string): {
   }[] = [];
   for (const boss of BOSSES) {
     for (const difficulty of boss.difficulties) {
-      if (difficulty.drops.some((drop) => drop.resourceId === resourceId)) {
+      if (bossDefaultDrops(boss.id, difficulty.id).some((drop) => drop.resourceId === resourceId)) {
         associations.push({
           bossId: boss.id,
           bossName: boss.name,
@@ -148,16 +148,13 @@ export function bossGoalAssociations(resourceId: string): {
 export type BossGoalStatus =
   | 'achieved'
   | 'in_progress'
-  | 'insufficient_samples'
-  | 'rate_pending';
+  | 'insufficient_samples';
 
 export type BossGoalEstimateSource =
   | 'achieved'
   | 'history'
-  | 'theory'
   | 'insufficient'
-  | 'unknown'
-  | 'zero-rate';
+  | 'zero-drop';
 
 export interface BossGoalProgress {
   goal: BossDropGoal;
@@ -170,35 +167,31 @@ export interface BossGoalProgress {
   defaultTicketsPerClear: number | null;
   ticketsPerClear: number | null;
   ticketManual: boolean;
-  baseRateBp: number | null;
-  loadoutDropRateBp: number | null;
-  calculatedRateBp: number | null;
-  theoryClears: number | null;
-  theoryTickets: number | null;
+  /** 关联 BOSS+难度的已确认记录：通过次数、实际掉落总数与单次平均实际掉落。 */
   actualClears: number;
   actualGoldTickets: number;
   actualSilverTickets: number;
-  recordedDropClears: number;
-  actualAtLeastOneRate: number | null;
-  actualExpectedQuantity: number | null;
-  historyAtLeastClears: number | null;
-  historyExpectedClears: number | null;
+  actualDropQuantity: number;
+  avgDropPerClear: number | null;
   estimatedClears: number | null;
   estimatedTickets: number | null;
   estimateSource: BossGoalEstimateSource;
   status: BossGoalStatus;
 }
 
+/**
+ * 只用实际数据估算：剩余数量 ÷ 关联 BOSS+难度历史“实际掉落总数 ÷ 实际通过次数”。
+ * 没有已确认样本，或历史单次平均实际掉落为 0 时不做任何猜测。
+ */
 export function computeBossGoalProgress(
   goal: BossDropGoal,
   options: {
     resource: ResourceView | null;
     inventory: InventoryResponse | null;
     bossStats: BossStatsResponse | null;
-    loadoutDropRateBp: number | null;
   },
 ): BossGoalProgress {
-  const { resource, inventory, bossStats, loadoutDropRateBp } = options;
+  const { resource, inventory, bossStats } = options;
   const found = findBossDifficulty(goal.bossId, goal.difficulty);
   const difficulty = found?.difficulty ?? null;
   const ticketResourceId = difficulty?.ticketResourceId ?? null;
@@ -209,8 +202,7 @@ export function computeBossGoalProgress(
         ? '银票'
         : null;
   const defaultTicketsPerClear = difficulty?.ticketsPerClear ?? null;
-  const ticketsPerClear =
-    goal.ticketPerClearOverride ?? defaultTicketsPerClear;
+  const ticketsPerClear = goal.ticketPerClearOverride ?? defaultTicketsPerClear;
   const entryList = inventory?.entries ?? [];
   const current = resource ? ownedQuantity(resource, entryList) : 0;
   const inventoryRecorded = entryList.some(
@@ -222,68 +214,37 @@ export function computeBossGoalProgress(
     (item) =>
       item.bossId === goal.bossId && item.difficulty === goal.difficulty,
   );
+  const actualClears = bucket?.clears ?? 0;
+  const actualGoldTickets = bucket?.goldTickets ?? 0;
+  const actualSilverTickets = bucket?.silverTickets ?? 0;
   const drop = bucket?.drops.find((item) => item.resourceId === goal.resourceId);
-  const baseRateBp = presetDropRateBp(
-    goal.bossId,
-    goal.difficulty,
-    goal.resourceId,
-  );
-  const calculatedRateBp =
-    baseRateBp === null
-      ? null
-      : actualPresetRateBp(baseRateBp, loadoutDropRateBp);
-  const recordedDropClears = drop?.recordedClears ?? 0;
-  const actualAtLeastOneRate = drop?.actualAtLeastOneRate ?? null;
-  const actualExpectedQuantity = drop?.actualExpectedQuantity ?? null;
-  const theoryClears =
-    remaining === 0
-      ? 0
-      : calculatedRateBp !== null && calculatedRateBp > 0
-        ? remaining / (calculatedRateBp / 10_000)
-        : null;
-  const historyAtLeastClears =
-    remaining === 0
-      ? 0
-      : actualAtLeastOneRate !== null && actualAtLeastOneRate > 0
-        ? remaining / actualAtLeastOneRate
-        : null;
-  const historyExpectedClears =
-    remaining === 0
-      ? 0
-      : actualExpectedQuantity !== null && actualExpectedQuantity > 0
-        ? remaining / actualExpectedQuantity
-        : null;
+  const actualDropQuantity = drop?.quantity ?? 0;
+  const avgDropPerClear =
+    actualClears > 0
+      ? drop?.avgPerClear ?? actualDropQuantity / actualClears
+      : null;
 
   let estimatedClears: number | null = null;
-  let estimateSource: BossGoalEstimateSource = 'unknown';
+  let estimateSource: BossGoalEstimateSource = 'insufficient';
   if (achieved) {
     estimatedClears = 0;
     estimateSource = 'achieved';
-  } else if (recordedDropClears > 0 && actualAtLeastOneRate !== null) {
-    estimatedClears = historyAtLeastClears;
-    estimateSource =
-      actualAtLeastOneRate > 0 ? 'history' : 'zero-rate';
-  } else if (baseRateBp === null) {
-    estimateSource = 'unknown';
-  } else if (calculatedRateBp === null || calculatedRateBp <= 0) {
-    estimateSource = 'zero-rate';
+  } else if (actualClears === 0) {
+    estimateSource = 'insufficient';
+  } else if (avgDropPerClear === null || avgDropPerClear <= 0) {
+    estimateSource = 'zero-drop';
   } else {
-    estimatedClears = theoryClears;
-    estimateSource = 'theory';
+    estimatedClears = remaining / avgDropPerClear;
+    estimateSource = 'history';
   }
   const estimatedTickets =
     estimatedClears !== null && ticketsPerClear !== null
       ? estimatedClears * ticketsPerClear
       : null;
-  const theoryTickets =
-    theoryClears !== null && ticketsPerClear !== null
-      ? theoryClears * ticketsPerClear
-      : null;
   let status: BossGoalStatus;
   if (achieved) status = 'achieved';
-  else if (recordedDropClears === 0)
-    status = baseRateBp === null ? 'rate_pending' : 'insufficient_samples';
-  else status = 'in_progress';
+  else if (estimateSource === 'history') status = 'in_progress';
+  else status = 'insufficient_samples';
 
   return {
     goal,
@@ -296,19 +257,11 @@ export function computeBossGoalProgress(
     defaultTicketsPerClear,
     ticketsPerClear,
     ticketManual: goal.ticketPerClearOverride !== null,
-    baseRateBp,
-    loadoutDropRateBp,
-    calculatedRateBp,
-    theoryClears,
-    theoryTickets,
-    actualClears: bucket?.clears ?? 0,
-    actualGoldTickets: bucket?.goldTickets ?? 0,
-    actualSilverTickets: bucket?.silverTickets ?? 0,
-    recordedDropClears,
-    actualAtLeastOneRate,
-    actualExpectedQuantity,
-    historyAtLeastClears,
-    historyExpectedClears,
+    actualClears,
+    actualGoldTickets,
+    actualSilverTickets,
+    actualDropQuantity,
+    avgDropPerClear,
     estimatedClears,
     estimatedTickets,
     estimateSource,
@@ -320,7 +273,6 @@ export const BOSS_GOAL_STATUS_LABELS: Record<BossGoalStatus, string> = {
   achieved: '已达成',
   in_progress: '进行中',
   insufficient_samples: '样本不足',
-  rate_pending: '掉率待补充',
 };
 
 export function bossDifficultyLabel(difficulty: BossDifficulty): string {

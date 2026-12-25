@@ -25,6 +25,9 @@ export const BOSS_ICON_PLAN: {
   // 仅有全息版图标可用，和装备池的 [Hologram] Genesis Badge 使用同一图标文件。
   { resourceId: 'genesis-badge', sourceName: '[Hologram] Genesis Badge', file: 'boss/genesis-badge.png' },
   { resourceId: 'eternal-chaos-dark-box', sourceName: '永恒混沌漆黑饰品箱', file: 'boss/eternal-chaos-dark-box.png' },
+  { resourceId: 'chaotic-pitched-accessory-box', sourceName: '混沌漆黑饰品箱', file: 'boss/chaotic-pitched-accessory-box.png' },
+  { resourceId: 'giant-quanah-crystal-mass', sourceName: '巨型奎纳水晶块', file: 'qcoin-100.png' },
+  { resourceId: 'berserked', sourceName: 'Berserked', file: 'boss/berserked.png' },
   { resourceId: 'quanah-eternal-armor-box', sourceName: 'Quanah Eternal Armor Box（辉耀箱子：上四）', file: 'boss/quanah-eternal-armor-box.png' },
   { resourceId: 'advanced-quanah-eternal-armor-box', sourceName: 'Advanced Quanah Eternal Armor Box（辉耀箱子：下三）', file: 'boss/advanced-quanah-eternal-armor-box.png' },
 ];

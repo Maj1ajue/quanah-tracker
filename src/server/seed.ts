@@ -3,6 +3,7 @@ import type { ResourceKind, ResourceScope } from '../shared/domain.ts';
 import {
   BOSS_COMMON_DROP_RESOURCE_IDS,
   BOSS_DROP_RESOURCE_SEEDS,
+  bossDefaultDrops,
 } from '../shared/boss.ts';
 import { DEFAULT_EXP_TABLE } from '../shared/exp.ts';
 import {
@@ -53,6 +54,36 @@ export const RESOURCE_RENAMES_V7: Record<
   orb: { name: '宝珠', aliases: 'Orb 宝珠' },
 };
 
+export const RESOURCE_RENAMES_V8: Record<
+  string,
+  { name: string; aliases: string }
+> = {
+  'grindstone-of-life': {
+    name: '生命研磨石 / 磨刀石',
+    aliases: 'Grindstone of Life 生命研磨石 磨刀石',
+  },
+  'mapae-fragment': {
+    name: '马牌碎片',
+    aliases: 'Mapae Fragment 马牌碎片 马牌',
+  },
+  'commander-earring': {
+    name: '船长姿态耳环',
+    aliases: 'Commanding Force Earring 支配之力耳环 1032316',
+  },
+  'huge-fear': {
+    name: '巨大的恐惧',
+    aliases: 'Endless Terror 无尽恐惧 1113306',
+  },
+  'magic-eyepatch': {
+    name: '蕴藏魔力的眼罩',
+    aliases: 'Magic Eyepatch 附有魔力的眼罩 魔法眼罩 1022278',
+  },
+  'cursed-spellbook-box': {
+    name: '被诅咒的魔道书选择箱',
+    aliases: "Will's Cursed Spellbook Selection Box 受诅咒的魔导书选择箱 2633926",
+  },
+};
+
 export const SEED_RESOURCES: SeedResource[] = [
   { id: 'qcoin', name: 'Q币', category: 'currency', kind: 'qcoin', aliases: 'Quanah Crystal Quanah Crystal Mass Giant Quanah Crystal Mass', scopes: ['hunt', 'tower'], order: 10, icon: 'qcoin-1.png' },
   { id: 'mesos', name: '金币', category: 'currency', kind: 'count', aliases: 'Mesos', scopes: ['hunt', 'tower'], order: 20, icon: 'mesos.png' },
@@ -60,19 +91,19 @@ export const SEED_RESOURCES: SeedResource[] = [
   { id: 'gold-ticket', name: '金票', category: 'currency', kind: 'count', aliases: 'Gold Entry Pass', scopes: ['hunt', 'tower'], order: 40, icon: 'gold-ticket.png' },
   { id: 'sacred-symbol-selector-coupon', name: '原初徽章交换券', category: 'coupon', kind: 'count', aliases: 'Sacred Symbol Selector Coupon', scopes: ['hunt', 'tower', 'boss'], order: 50, icon: 'sacred-symbol-coupon.png' },
   { id: 'arcane-symbol-selector-coupon', name: '神秘徽章交换券', category: 'coupon', kind: 'count', aliases: 'Arcane Symbol Selector Coupon', scopes: ['hunt', 'tower', 'boss'], order: 60, icon: 'arcane-symbol-coupon.png' },
-  { id: 'sol-erda-fragment', name: '索尔艾尔达碎片', category: 'material', kind: 'count', aliases: 'Sol Erda Fragment', scopes: ['hunt', 'tower', 'boss'], order: 70, icon: 'sol-erda-fragment.png' },
-  { id: 'grindstone-of-life', name: '生命研磨石', category: 'material', kind: 'count', aliases: 'Grindstone of Life', scopes: ['hunt', 'tower'], order: 80, icon: 'grindstone-of-life.png' },
-  { id: 'mapae-fragment', name: '马牌', category: 'material', kind: 'count', aliases: 'Mapae Fragment', scopes: ['hunt', 'tower'], order: 90, icon: 'mapae-fragment.png' },
+  { id: 'sol-erda-fragment', name: '索尔艾尔达碎片', category: 'material', kind: 'count', aliases: 'Sol Erda Fragment', scopes: ['hunt', 'tower'], order: 70, icon: 'sol-erda-fragment.png' },
+  { id: 'grindstone-of-life', name: '生命研磨石 / 磨刀石', category: 'material', kind: 'count', aliases: 'Grindstone of Life 生命研磨石 磨刀石', scopes: ['hunt', 'tower', 'boss'], order: 80, icon: 'grindstone-of-life.png' },
+  { id: 'mapae-fragment', name: '马牌碎片', category: 'material', kind: 'count', aliases: 'Mapae Fragment 马牌碎片 马牌 Inspector Mapae', scopes: ['hunt', 'tower', 'boss'], order: 90, icon: 'mapae-fragment.png' },
   { id: 'orb', name: '宝珠', category: 'material', kind: 'count', aliases: 'Orb 宝珠', scopes: ['hunt', 'tower'], order: 100, icon: 'orb.png' },
   { id: 'exp', name: '经验值', category: 'other', kind: 'exp', aliases: 'EXP Experience', scopes: ['hunt', 'tower'], order: 110, icon: 'exp.png' },
   { id: 'quanah-eternal-armor-box', name: '辉耀箱子：上四', category: 'equipment', kind: 'count', aliases: 'Quanah Eternal Armor Box 辉耀箱子 上四', scopes: ['tower', 'boss'], order: 120, icon: BOSS_RESOURCE_ICON_FILES.get('quanah-eternal-armor-box') ?? null },
   { id: 'advanced-quanah-eternal-armor-box', name: '辉耀箱子：下三', category: 'equipment', kind: 'count', aliases: 'Advanced Quanah Eternal Armor Box 辉耀箱子 下三', scopes: ['tower', 'boss'], order: 130, icon: BOSS_RESOURCE_ICON_FILES.get('advanced-quanah-eternal-armor-box') ?? null },
-  { id: 'prismatic-jewel-gem', name: '彩宝石', category: 'jewel', kind: 'count', aliases: 'Prismatic Jewel 彩宝石 棱镜宝石', scopes: ['tower', 'boss'], order: 140, icon: 'prismatic-jewel.png' },
-  { id: 'purple-jewel', name: '紫宝石', category: 'jewel', kind: 'count', aliases: 'Purple Jewel 紫宝石', scopes: ['tower', 'boss'], order: 150, icon: 'purple-jewel.png' },
-  { id: 'gray-jewel', name: '灰宝石', category: 'jewel', kind: 'count', aliases: 'Gray Jewel 灰宝石', scopes: ['tower', 'boss'], order: 160, icon: 'gray-jewel.png' },
-  { id: 'blue-jewel', name: '蓝宝石', category: 'jewel', kind: 'count', aliases: 'Blue Jewel 蓝宝石', scopes: ['tower', 'boss'], order: 170, icon: 'blue-jewel.png' },
-  { id: 'green-jewel', name: '绿宝石', category: 'jewel', kind: 'count', aliases: 'Green Jewel 绿宝石', scopes: ['tower', 'boss'], order: 180, icon: 'green-jewel.png' },
-  { id: 'red-jewel', name: '红宝石', category: 'jewel', kind: 'count', aliases: 'Red Jewel 红宝石', scopes: ['tower', 'boss'], order: 190, icon: 'red-jewel.png' },
+  { id: 'prismatic-jewel-gem', name: '彩宝石', category: 'jewel', kind: 'count', aliases: 'Prismatic Jewel 彩宝石 棱镜宝石', scopes: ['tower'], order: 140, icon: 'prismatic-jewel.png' },
+  { id: 'purple-jewel', name: '紫宝石', category: 'jewel', kind: 'count', aliases: 'Purple Jewel 紫宝石', scopes: ['tower'], order: 150, icon: 'purple-jewel.png' },
+  { id: 'gray-jewel', name: '灰宝石', category: 'jewel', kind: 'count', aliases: 'Gray Jewel 灰宝石', scopes: ['tower'], order: 160, icon: 'gray-jewel.png' },
+  { id: 'blue-jewel', name: '蓝宝石', category: 'jewel', kind: 'count', aliases: 'Blue Jewel 蓝宝石', scopes: ['tower'], order: 170, icon: 'blue-jewel.png' },
+  { id: 'green-jewel', name: '绿宝石', category: 'jewel', kind: 'count', aliases: 'Green Jewel 绿宝石', scopes: ['tower'], order: 180, icon: 'green-jewel.png' },
+  { id: 'red-jewel', name: '红宝石', category: 'jewel', kind: 'count', aliases: 'Red Jewel 红宝石', scopes: ['tower'], order: 190, icon: 'red-jewel.png' },
   { id: 'allotment-card', name: '分配卡', category: 'other', kind: 'count', aliases: 'Allotment Card', scopes: ['tower'], order: 200, icon: 'allotment-card.png' },
   ...BOSS_DROP_RESOURCE_SEEDS.map((resource, index) => ({
     id: resource.id,
@@ -238,7 +269,7 @@ export function seedDatabase(
   ensureDefaultSettings(db);
   ensureLoadouts(db, nowIso);
   ensureForgeCatalog(db, nowIso);
-  if (fresh) setSetting(db, 'catalogVersion', '7');
+  if (fresh) setSetting(db, 'catalogVersion', '8');
 }
 
 export function ensureForgeCatalog(db: DatabaseSync, nowIso: string): void {
@@ -274,6 +305,16 @@ export function ensureForgeCatalog(db: DatabaseSync, nowIso: string): void {
       );
     }
   }
+  // 这四项不在强化装备池内；目录行、掉落与现有资源仍保留，只作为软过滤标记。
+  db.prepare(
+    `UPDATE equipment_items SET is_consumable = 1
+     WHERE is_custom = 0 AND name IN (
+       '永恒混沌漆黑饰品箱',
+       '辉耀箱子：上四',
+       '辉耀箱子：下三',
+       '诺斯的花卉宝石'
+     )`,
+  ).run();
 }
 
 /**
@@ -459,10 +500,49 @@ export function upgradeCatalogToV6(db: DatabaseSync, nowIso: string): void {
       | { name: string; image: string | null; is_hologram: number; cost_resource_id: string }
       | undefined;
     if (!target) continue;
+    const hasInstances =
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'equipment_instances'",
+        )
+        .get() !== undefined;
+    let targetInstanceId: string | null = null;
+    if (hasInstances) {
+      const active = db
+        .prepare(
+          'SELECT id FROM equipment_instances WHERE type_id = ? AND archived = 0 ORDER BY seq LIMIT 1',
+        )
+        .get(alias.toId) as { id: string } | undefined;
+      if (active) {
+        targetInstanceId = active.id;
+      } else {
+        const seq = (
+          db
+            .prepare(
+              'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM equipment_instances WHERE type_id = ?',
+            )
+            .get(alias.toId) as { seq: number }
+        ).seq;
+        targetInstanceId = `v6-${alias.toId}-${seq}`;
+        db.prepare(
+          `INSERT INTO equipment_instances
+            (id, type_id, label, seq, status, current_star, potential_tier,
+             note, archived, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'in_use', 0, '', '', 0, ?, ?)`,
+        ).run(
+          targetInstanceId,
+          alias.toId,
+          `${target.name} #${seq}`,
+          seq,
+          nowIso,
+          nowIso,
+        );
+      }
+    }
     db.prepare(
       `UPDATE forge_records
        SET equipment_id = ?, equipment_name = ?, equipment_image = ?,
-           is_hologram = ?, resource_id = ?
+           is_hologram = ?, resource_id = ?, instance_id = COALESCE(?, instance_id)
        WHERE equipment_id = ?`,
     ).run(
       alias.toId,
@@ -470,9 +550,21 @@ export function upgradeCatalogToV6(db: DatabaseSync, nowIso: string): void {
       target.image,
       target.is_hologram,
       target.cost_resource_id,
+      targetInstanceId,
       alias.fromId,
     );
-    db.prepare('DELETE FROM equipment_items WHERE id = ? AND is_custom = 0').run(alias.fromId);
+    if (hasInstances && targetInstanceId) {
+      db.prepare(
+        `UPDATE equipment_instances SET archived = 1, updated_at = ?
+         WHERE type_id = ? AND id <> ?`,
+      ).run(nowIso, alias.fromId, targetInstanceId);
+      db.prepare(
+        `UPDATE equipment_items SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+         WHERE id = ? AND is_custom = 0`,
+      ).run(nowIso, nowIso, alias.fromId);
+    } else {
+      db.prepare('DELETE FROM equipment_items WHERE id = ? AND is_custom = 0').run(alias.fromId);
+    }
   }
   // 内置装备统一中文名；只同步仍引用内置项的记录，自定义装备历史快照保持原样。
   db.prepare(
@@ -524,10 +616,17 @@ export function upgradeCatalogToV7(db: DatabaseSync, nowIso: string): void {
     insertScope.run(resourceId, 'boss');
   }
   const deleteEquipment = db.prepare(
-    'DELETE FROM equipment_items WHERE id = ? AND is_custom = 0',
+    `UPDATE equipment_items
+     SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+     WHERE id = ? AND is_custom = 0`,
+  );
+  const archiveInstances = db.prepare(
+    `UPDATE equipment_instances SET archived = 1, updated_at = ?
+     WHERE type_id = ? AND archived = 0`,
   );
   for (const equipmentId of FORGE_EQUIPMENT_REMOVED_IDS) {
-    deleteEquipment.run(equipmentId);
+    deleteEquipment.run(nowIso, nowIso, equipmentId);
+    archiveInstances.run(nowIso, equipmentId);
   }
   // 巨大恐惧/全息巨大恐惧改用稳定 ASCII 文件名；历史强化记录跟着内置装备更新图片快照。
   const genericSlots = DEFAULT_GENERIC_EQUIPMENT_IDS.map(() => '?').join(', ');
@@ -544,6 +643,111 @@ export function upgradeCatalogToV7(db: DatabaseSync, nowIso: string): void {
      )`,
   ).run(...DEFAULT_GENERIC_EQUIPMENT_IDS);
   setSetting(db, 'catalogVersion', '7');
+}
+
+/**
+ * 目录 v8：补齐金票 BOSS 通用掉落与 3 金票统一池所需的新物品，移除
+ * 索尔艾尔达碎片 / 六色宝石的 BOSS 适用标记，并给旧 BOSS 记录补上掉落池快照。
+ */
+export function upgradeCatalogToV8(db: DatabaseSync, nowIso: string): void {
+  if (Number(settingValue(db, 'catalogVersion') ?? 0) >= 8) return;
+  const insertResource = db.prepare(
+    `INSERT OR IGNORE INTO resources
+      (id, name, category, kind, aliases, sort_order, active, icon, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+  );
+  const insertScope = db.prepare(
+    'INSERT OR IGNORE INTO resource_scopes (resource_id, activity) VALUES (?, ?)',
+  );
+  for (const resource of SEED_RESOURCES) {
+    insertResource.run(
+      resource.id,
+      resource.name,
+      resource.category,
+      resource.kind,
+      resource.aliases,
+      resource.order,
+      resource.icon,
+      nowIso,
+      nowIso,
+    );
+  }
+  for (const resource of SEED_RESOURCES) {
+    for (const scope of resource.scopes) insertScope.run(resource.id, scope);
+  }
+  const updateResource = db.prepare(
+    'UPDATE resources SET name = ?, aliases = ?, icon = ?, updated_at = ? WHERE id = ?',
+  );
+  const updateLootSnapshot = db.prepare(
+    'UPDATE loot_entries SET resource_name_snapshot = ? WHERE resource_id = ?',
+  );
+  const updateBossLootSnapshot = db.prepare(
+    'UPDATE boss_loot_entries SET resource_name_snapshot = ? WHERE resource_id = ?',
+  );
+  const iconByResource = new Map(
+    SEED_RESOURCES.map((resource) => [resource.id, resource.icon]),
+  );
+  for (const [resourceId, display] of Object.entries(RESOURCE_RENAMES_V8)) {
+    updateResource.run(
+      display.name,
+      display.aliases,
+      iconByResource.get(resourceId) ?? null,
+      nowIso,
+      resourceId,
+    );
+    updateLootSnapshot.run(display.name, resourceId);
+    updateBossLootSnapshot.run(display.name, resourceId);
+  }
+  for (const resourceId of [
+    'prismatic-jewel-gem',
+    'purple-jewel',
+    'gray-jewel',
+    'blue-jewel',
+    'green-jewel',
+    'red-jewel',
+    'sol-erda-fragment',
+  ]) {
+    db.prepare(
+      "DELETE FROM resource_scopes WHERE resource_id = ? AND activity = 'boss'",
+    ).run(resourceId);
+  }
+  for (const resourceId of BOSS_COMMON_DROP_RESOURCE_IDS) {
+    insertScope.run(resourceId, 'boss');
+  }
+  const records = db
+    .prepare("SELECT id, boss_id, difficulty, drop_pool_json FROM boss_records")
+    .all() as unknown as {
+    id: string;
+    boss_id: string;
+    difficulty: string;
+    drop_pool_json: string;
+  }[];
+  const lootRows = db.prepare(
+    'SELECT DISTINCT resource_id FROM boss_loot_entries WHERE boss_record_id = ? ORDER BY id',
+  );
+  const updatePool = db.prepare(
+    'UPDATE boss_records SET drop_pool_json = ? WHERE id = ?',
+  );
+  for (const record of records) {
+    let existing: string[] = [];
+    try {
+      const parsed = JSON.parse(record.drop_pool_json || '[]') as unknown;
+      if (Array.isArray(parsed)) {
+        existing = parsed.filter((id): id is string => typeof id === 'string');
+      }
+    } catch {
+      existing = [];
+    }
+    if (existing.length > 0) continue;
+    const pool = bossDefaultDrops(record.boss_id, record.difficulty).map(
+      (drop) => drop.resourceId,
+    );
+    for (const row of lootRows.all(record.id) as unknown as { resource_id: string }[]) {
+      if (!pool.includes(row.resource_id)) pool.push(row.resource_id);
+    }
+    updatePool.run(JSON.stringify(pool), record.id);
+  }
+  setSetting(db, 'catalogVersion', '8');
 }
 
 /**

@@ -51,7 +51,7 @@ describe('现有资源只读台账：总获取、总消耗与消耗详情', () =
       bossId: 'will', difficulty: 'hard', clears: 2, ticketsUsed: 3,
       note: '手动门票与通用掉落', entries: [
         { resourceId: 'twilight-mark', quantity: 2, dropClears: 1 },
-        { resourceId: 'prismatic-jewel-gem', quantity: 7, dropClears: 2 },
+        { resourceId: 'commander-earring', quantity: 7, dropClears: 2 },
       ],
     });
     extras.finalizeBossRecord(will.id);
@@ -105,11 +105,18 @@ describe('现有资源只读台账：总获取、总消耗与消耗详情', () =
       currentQuantity: 90,
     });
     expect(byId.get('prismatic-jewel-gem')).toMatchObject({
-      totalAcquired: 12,
+      totalAcquired: 5,
       directAcquired: 5,
+      bossAcquired: 0,
+      totalConsumed: 0,
+      currentQuantity: 5,
+    });
+    expect(byId.get('commander-earring')).toMatchObject({
+      totalAcquired: 7,
+      directAcquired: 0,
       bossAcquired: 7,
       totalConsumed: 0,
-      currentQuantity: 12,
+      currentQuantity: 7,
     });
     expect(byId.get('silver-ticket')).toMatchObject({
       totalAcquired: 0,

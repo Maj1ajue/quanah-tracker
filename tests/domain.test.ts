@@ -8,10 +8,11 @@ import {
 } from '../src/shared/domain.ts';
 
 describe('时长与取整规则', () => {
-  it('刷怪实际用时最多 99 分 59 秒', () => {
+  it('刷怪实际用时为可选且不设 99 分钟上限', () => {
     expect(() => validateHuntDuration(1800)).not.toThrow();
     expect(() => validateHuntDuration(5999)).not.toThrow();
-    expect(() => validateHuntDuration(6000)).toThrow(RuleError);
+    expect(() => validateHuntDuration(6000)).not.toThrow();
+    expect(() => validateHuntDuration(600_000)).not.toThrow();
     expect(() => validateHuntDuration(0)).toThrow(RuleError);
     expect(() => validateHuntDuration(1.5)).toThrow(RuleError);
   });

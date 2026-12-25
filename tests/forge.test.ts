@@ -9,6 +9,7 @@ import {
   ensureForgeCatalog,
   upgradeCatalogToV6,
   upgradeCatalogToV7,
+  upgradeCatalogToV8,
 } from '../src/server/seed.ts';
 import { createTestLedger } from './helpers.ts';
 
@@ -59,7 +60,7 @@ describe('第三批：装备强化消耗', () => {
     expect(FORGE_EQUIPMENT_SEEDS.filter((e) => e.legacyName.startsWith('Mitras Rage '))).toHaveLength(5);
     expect(FORGE_EQUIPMENT_SEEDS.filter((e) => e.legacyName.startsWith('Libaes Supercharged '))).toHaveLength(7);
     const equipment = extras.listForgeEquipment();
-    expect(equipment).toHaveLength(107);
+    expect(equipment).toHaveLength(103);
     expect(equipment.some((item) => item.name === 'Inspector' || item.name === 'Mapae' || item.name === 'Eternal Mage Hat')).toBe(false);
     const mapae = equipment.find((item) => item.name === '监察官马牌（Inspector Mapae）');
     expect(mapae?.costResourceId).toBe('mapae-fragment');
@@ -211,7 +212,7 @@ describe('第三批：装备强化消耗', () => {
     expect(csv).toContain('区间消耗');
 
     const backup = ledger.createBackup();
-    expect(backup.version).toBe(4);
+    expect(backup.version).toBe(7);
     expect(backup.data.forge_records).toHaveLength(2);
     ledger.resetAllData('清除');
     expect(extras.listForgeRecords()).toHaveLength(0);
@@ -261,14 +262,22 @@ describe('第三批：装备强化消耗', () => {
     );
     insertEquipment.run(oldMapae, 'Mapae', 'mapae-fragment', now, now);
     insertEquipment.run(oldEndless, 'Endless Terror', 'qcoin', now, now);
+    const insertInstance = h.db.prepare(
+      `INSERT INTO equipment_instances
+        (id, type_id, label, seq, status, current_star, potential_tier, note,
+         archived, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'in_use', 0, '', '', 0, ?, ?)`,
+    );
+    insertInstance.run('legacy-mapae-instance', oldMapae, 'Mapae #1', now, now);
+    insertInstance.run('legacy-endless-instance', oldEndless, 'Endless Terror #1', now, now);
     const insertRecord = h.db.prepare(
       `INSERT INTO forge_records
-        (id, equipment_id, equipment_name, equipment_image, is_hologram, resource_id,
+        (id, equipment_id, instance_id, equipment_name, equipment_image, is_hologram, resource_id,
          type, note, initial_quantity, total_consumed, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, 0, ?, 'star', '', 10, 1, ?, ?)`,
+       VALUES (?, ?, ?, ?, NULL, 0, ?, 'star', '', 10, 1, ?, ?)`,
     );
-    insertRecord.run('legacy-mapae', oldMapae, 'Mapae', 'mapae-fragment', now, now);
-    insertRecord.run('legacy-endless', oldEndless, 'Endless Terror', 'qcoin', now, now);
+    insertRecord.run('legacy-mapae', oldMapae, 'legacy-mapae-instance', 'Mapae', 'mapae-fragment', now, now);
+    insertRecord.run('legacy-endless', oldEndless, 'legacy-endless-instance', 'Endless Terror', 'qcoin', now, now);
     h.db.prepare("UPDATE settings SET value = '5' WHERE key = 'catalogVersion'").run();
     upgradeCatalogToV6(h.db, now);
     expect(extras.getForgeRecord('legacy-mapae')).toMatchObject({
@@ -282,13 +291,25 @@ describe('第三批：装备强化消耗', () => {
       equipmentName: '巨大的恐惧',
       resourceId: 'qcoin',
     });
+    expect(extras.getForgeRecord('legacy-mapae').instanceLabel).toBe(
+      '监察官马牌（Inspector Mapae） #1',
+    );
+    expect(extras.getForgeRecord('legacy-endless').instanceLabel).toBe(
+      '巨大的恐惧 #1',
+    );
+    expect(
+      extras
+        .listForgeInstances(undefined, true)
+        .filter((item) => item.archived)
+        .some((item) => item.typeId === oldMapae),
+    ).toBe(true);
     const equipment = extras.listForgeEquipment();
     expect(equipment.some((item) => item.id === oldMapae || item.id === oldEndless)).toBe(false);
     expect(equipment.filter((item) => item.name === '监察官马牌（Inspector Mapae）')).toHaveLength(1);
     expect(equipment.filter((item) => item.name === '巨大的恐惧')).toHaveLength(1);
   });
 
-  it('目录 v7 删除 3 件内置装备但保留旧记录快照，并恢复快捷中文名与通用 BOSS scope', () => {
+  it('目录 v7 删除 3 件内置装备但保留旧记录快照，v8 起宝石不再属于 BOSS 掉落', () => {
     const { h, extras } = setup();
     const now = new Date(h.now()).toISOString();
     const removed: [string, string][] = [
@@ -303,14 +324,22 @@ describe('第三批：装备强化消耗', () => {
     );
     const insertRecord = h.db.prepare(
       `INSERT INTO forge_records
-        (id, equipment_id, equipment_name, equipment_image, is_hologram, resource_id,
+        (id, equipment_id, instance_id, equipment_name, equipment_image, is_hologram, resource_id,
          type, note, initial_quantity, total_consumed, created_at, updated_at)
-       VALUES (?, ?, ?, NULL, 0, 'qcoin', 'star', '历史说明', 10, 1, ?, ?)`,
+       VALUES (?, ?, ?, ?, NULL, 0, 'qcoin', 'star', '历史说明', 10, 1, ?, ?)`,
+    );
+    const insertInstance = h.db.prepare(
+      `INSERT INTO equipment_instances
+        (id, type_id, label, seq, status, current_star, potential_tier, note,
+         archived, created_at, updated_at)
+       VALUES (?, ?, ?, 1, 'in_use', 0, '', '', 0, ?, ?)`,
     );
     for (const [legacy, chinese] of removed) {
       const id = forgeSeedId(legacy);
       insertEquipment.run(id, chinese, now, now);
-      insertRecord.run(`removed-${legacy}`, id, chinese, now, now);
+      const instanceId = `removed-instance-${legacy}`;
+      insertInstance.run(instanceId, id, `${chinese} #1`, now, now);
+      insertRecord.run(`removed-${legacy}`, id, instanceId, chinese, now, now);
     }
     h.db.prepare("UPDATE resources SET name = 'Prismatic Jewel（彩宝石）', aliases = '彩宝石' WHERE id = 'prismatic-jewel-gem'").run();
     h.db.prepare("DELETE FROM resource_scopes WHERE resource_id = 'prismatic-jewel-gem' AND activity = 'boss'").run();
@@ -323,10 +352,232 @@ describe('第三批：装备强化消耗', () => {
         equipmentName: chinese, note: '历史说明', totalConsumed: 1,
       });
     }
-    expect(equipment).toHaveLength(107);
+    expect(equipment).toHaveLength(103);
     ensureForgeCatalog(h.db, now);
-    expect(extras.listForgeEquipment()).toHaveLength(107);
+    expect(extras.listForgeEquipment()).toHaveLength(103);
     expect(h.ledger.getCatalog().resources.find((item) => item.id === 'prismatic-jewel-gem')?.name).toBe('彩宝石');
-    expect(h.ledger.getCatalog().resources.find((item) => item.id === 'prismatic-jewel-gem')?.scopes).toContain('boss');
+    upgradeCatalogToV8(h.db, now);
+    expect(h.ledger.getCatalog().resources.find((item) => item.id === 'prismatic-jewel-gem')?.scopes).not.toContain('boss');
+  });
+
+  it('同名多备件独立追踪：自动序号、改名/状态/星级/潜能、归档历史与旧接口默认兜底', () => {
+    const { extras, h } = setup();
+    const hat = extras.listForgeEquipment().find((item) => item.name === '永恒法师帽子')!;
+    const firstRecord = extras.createForgeRecord({
+      equipmentId: hat.id,
+      type: 'star',
+      nodes: [{ name: '第一次上星', remaining: 220 }],
+    });
+    expect(firstRecord).toMatchObject({
+      instanceLabel: '永恒法师帽子 #1',
+      instanceStatus: 'in_use',
+      instanceCurrentStar: 0,
+      instanceArchived: false,
+    });
+    expect(extras.listForgeInstances(hat.id)).toHaveLength(1);
+    expect(extras.listForgeInstances(hat.id)[0]).toMatchObject({
+      seq: 1,
+      label: '永恒法师帽子 #1',
+    });
+
+    const second = extras.createForgeInstance({
+      typeId: hat.id,
+      label: '暴击备件',
+      status: 'backup',
+      currentStar: 12,
+      potentialTier: '真3',
+      note: '备用的一件',
+    });
+    expect(second).toMatchObject({
+      label: '暴击备件',
+      seq: 2,
+      status: 'backup',
+      currentStar: 12,
+      potentialTier: '真3',
+      note: '备用的一件',
+      archived: false,
+    });
+    expect(errorCode(() =>
+      extras.createForgeInstance({ typeId: hat.id, label: '暴击备件' }),
+    )).toBe('INSTANCE_LABEL_EXISTS');
+    const secondRecord = extras.createForgeRecord({
+      equipmentId: hat.id,
+      instanceId: second.id,
+      type: 'star',
+      nodes: [{ name: '第二次上星', remaining: 200 }],
+    });
+    expect(secondRecord).toMatchObject({
+      instanceId: second.id,
+      instanceLabel: '暴击备件',
+      instanceStatus: 'backup',
+      instanceCurrentStar: 12,
+      instancePotentialTier: '真3',
+    });
+    const other = extras.listForgeEquipment().find(
+      (item) => item.name === '永恒法师长袍',
+    )!;
+    expect(errorCode(() =>
+      extras.createForgeRecord({
+        equipmentId: other.id,
+        instanceId: second.id,
+        type: 'potential',
+        nodes: [{ name: '洗潜能', remaining: 1 }],
+      }),
+    )).toBe('INSTANCE_TYPE_MISMATCH');
+    const updated = extras.updateForgeInstance(second.id, {
+      label: '改名的备件',
+      status: 'retired',
+      currentStar: 17,
+      potentialTier: '超3',
+      note: '已停用',
+    });
+    expect(updated).toMatchObject({
+      label: '改名的备件',
+      status: 'retired',
+      currentStar: 17,
+      potentialTier: '超3',
+      note: '已停用',
+    });
+    expect(extras.listForgeInstances(hat.id)).toHaveLength(2);
+
+    const stats = extras.getForgeStats();
+    expect(stats.equipment).toHaveLength(1);
+    expect(stats.equipment[0]).toMatchObject({
+      equipmentId: hat.id,
+      recordCount: 2,
+      total: 34,
+    });
+    expect(stats.records).toHaveLength(2);
+
+    const archived = extras.deleteForgeInstance(second.id);
+    expect(archived).toEqual({ deleted: true, recordCount: 1 });
+    expect(extras.listForgeInstances(hat.id)).toHaveLength(1);
+    expect(extras.getForgeRecord(secondRecord.id)).toMatchObject({
+      instanceLabel: '改名的备件',
+      instanceArchived: true,
+    });
+    expect(extras.listForgeRecords()).toHaveLength(2);
+    expect(errorCode(() =>
+      extras.createForgeRecord({
+        equipmentId: hat.id,
+        instanceId: second.id,
+        type: 'potential',
+        nodes: [{ name: '不应成功', remaining: 1 }],
+      }),
+    )).toBe('INSTANCE_ARCHIVED');
+
+    // 旧调用不传 instanceId：仍自动落到该类型默认实例。
+    const legacyCall = extras.createForgeRecord({
+      equipmentId: hat.id,
+      type: 'potential',
+      nodes: [{ name: '旧接口', remaining: 180 }],
+    });
+    expect(legacyCall.instanceId).toBe(firstRecord.instanceId);
+    expect(legacyCall.instanceLabel).toBe('永恒法师帽子 #1');
+
+    const custom = extras.createForgeEquipment({ name: '最后添加的自定义帽' });
+    expect(extras.listForgeEquipment()[0]!.isCustom).toBe(false);
+    expect(extras.listForgeEquipment().at(-1)?.id).toBe(custom.id);
+
+    const beforeDelete = h.db
+      .prepare('SELECT archived_at FROM equipment_items WHERE id = ?')
+      .get(custom.id) as { archived_at: string | null };
+    expect(beforeDelete.archived_at).toBeNull();
+    extras.deleteForgeEquipment(custom.id);
+    expect(
+      h.db
+        .prepare('SELECT archived_at, is_custom FROM equipment_items WHERE id = ?')
+        .get(custom.id),
+    ).toMatchObject({ is_custom: 1 });
+    expect(
+      (h.db
+        .prepare('SELECT archived_at FROM equipment_items WHERE id = ?')
+        .get(custom.id) as { archived_at: string | null }).archived_at,
+    ).not.toBeNull();
+    expect(extras.listForgeEquipment().some((item) => item.id === custom.id)).toBe(false);
+    expect(extras.listForgeEquipment().some((item) => item.name === '辉耀箱子：上四')).toBe(false);
+  });
+
+  it('全息装备不分备件、统一汇总为“全息装备”；普通装备仍按类型→备件实例管理', () => {
+    const { extras, ledger } = setup();
+    const holo = extras.listForgeEquipment().find((item) => item.name === '[全息] 梦幻腰带')!;
+    const firstHolo = extras.createForgeRecord({
+      equipmentId: holo.id,
+      type: 'star',
+      nodes: [{ name: '全息上星', remaining: 220 }],
+    });
+    expect(firstHolo).toMatchObject({
+      instanceId: null,
+      instanceLabel: '全息装备（不分备件）',
+      isHologram: true,
+      equipmentName: '[全息] 梦幻腰带',
+      totalConsumed: 14,
+    });
+    expect(extras.listForgeInstances(holo.id)).toHaveLength(0);
+    expect(
+      extras.listForgeInstances(undefined, true).some((item) => item.typeId === holo.id),
+    ).toBe(false);
+    expect(
+      errorCode(() => extras.createForgeInstance({ typeId: holo.id, label: '不应创建' })),
+    ).toBe('HOLOGRAM_NO_INSTANCE');
+
+    // 全息马牌装备同样不生成备件，消耗仍按 Q币 / 马牌分项统计。
+    const customHolo = extras.createForgeEquipment({
+      name: '全息马牌测试',
+      costResourceId: 'mapae-fragment',
+      isHologram: true,
+    });
+    extras.createForgeRecord({
+      equipmentId: customHolo.id,
+      type: 'spark',
+      nodes: [{ name: '火花', remaining: 7 }],
+    });
+    extras.createForgeRecord({
+      equipmentId: customHolo.id,
+      type: 'potential',
+      nodes: [{ name: '洗潜能', remaining: 6 }],
+    });
+    // 类型改名不影响已有记录的名称/图片快照。
+    extras.updateForgeEquipment(customHolo.id, {
+      name: '改名后的全息马牌',
+      isHologram: true,
+      costResourceId: 'mapae-fragment',
+    });
+    const snapshot = extras.getForgeStats().records.find((record) => record.equipmentId === customHolo.id)!;
+    expect(snapshot.equipmentName).toBe('全息马牌测试');
+
+    const stats = extras.getForgeStats();
+    const holoGroups = stats.equipment.filter((group) => group.isHologram);
+    expect(holoGroups).toHaveLength(1);
+    expect(holoGroups[0]).toMatchObject({
+      equipmentId: 'hologram',
+      equipmentName: '全息装备',
+      resourceId: 'mixed',
+      recordCount: 3,
+      qcoin: 14,
+      mapae: 4,
+      star: 14,
+      potential: 1,
+      spark: 3,
+      total: 18,
+    });
+    expect(stats.hologram).toMatchObject({ qcoin: 14, mapae: 4, total: 18, recordCount: 3 });
+    expect(stats.global).toMatchObject({ qcoin: 14, mapae: 4, total: 18, recordCount: 3 });
+
+    // 普通装备继续沿用类型 → 备件实例。
+    const hat = extras.listForgeEquipment().find((item) => item.name === '永恒法师帽子')!;
+    const normal = extras.createForgeRecord({
+      equipmentId: hat.id,
+      type: 'star',
+      nodes: [{ name: '普通上星', remaining: 200 }],
+    });
+    expect(normal.instanceId).toBeTruthy();
+    expect(normal.instanceLabel).toBe('永恒法师帽子 #1');
+    expect(extras.listForgeInstances(hat.id)).toHaveLength(1);
+    const all = extras.getForgeStats();
+    expect(all.equipment.some((group) => group.equipmentId === hat.id)).toBe(true);
+    expect(all.equipment.filter((group) => group.isHologram)).toHaveLength(1);
+    expect(all.hologram.recordCount).toBe(3);
+    void ledger;
   });
 });

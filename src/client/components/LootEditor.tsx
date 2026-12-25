@@ -8,6 +8,7 @@ import { api, errorMessage } from '../api.ts';
 import { Icon } from '../icons.tsx';
 import { Modal, useToast } from '../ui.tsx';
 import { ResourceIcon } from './ResourceIcon.tsx';
+import { normalizeCountInput } from '../utils.ts';
 import {
   formatQuantity,
   lootKey,
@@ -23,6 +24,8 @@ interface LootEditorProps {
   editable: boolean;
   onDirty: () => void;
   refreshCatalog: () => Promise<CatalogResponse>;
+  /** 由服务端差值推导的掉落行（如索尔艾尔达碎片）不由本编辑器直接填写。 */
+  excludeResourceIds?: string[];
 }
 
 export function LootEditor({
@@ -33,6 +36,7 @@ export function LootEditor({
   editable,
   onDirty,
   refreshCatalog,
+  excludeResourceIds,
 }: LootEditorProps) {
   const toast = useToast();
   const [search, setSearch] = useState('');
@@ -51,11 +55,13 @@ export function LootEditor({
     [catalog.resources, hiddenIds],
   );
   const resources = useMemo(
-    () =>
-      resourcesForSession(session, catalog).filter(
-        (resource) => !hiddenIds.has(resource.id),
-      ),
-    [session, catalog, hiddenIds],
+    () => {
+      const excluded = new Set(excludeResourceIds ?? []);
+      return resourcesForSession(session, catalog).filter(
+        (resource) => !hiddenIds.has(resource.id) && !excluded.has(resource.id),
+      );
+    },
+    [session, catalog, hiddenIds, excludeResourceIds],
   );
   const categoryNames = useMemo(
     () => new Map(catalog.categories.map((category) => [category.id, category.name])),
@@ -72,7 +78,7 @@ export function LootEditor({
   });
 
   function setValue(key: string, value: string) {
-    setValues((current) => ({ ...current, [key]: value }));
+    setValues((current) => ({ ...current, [key]: normalizeCountInput(value) }));
     onDirty();
   }
 
@@ -170,7 +176,7 @@ export function LootEditor({
     <div className="loot-editor">
       <div className="loot-toolbar">
         <div>
-          <h3>本局掉落</h3>
+          <h3>{session.activity === 'hunt' ? '本批总掉落' : '本局掉落'}</h3>
           <p className="helper-text">
             空白 = 尚未记录，输入 0 才是明确零产出。
             {editable && ' Q币任一规格有内容时，其余空白规格保存为 0。'}

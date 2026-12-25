@@ -163,8 +163,6 @@ function bossStatsFilters(search: URLSearchParams): BossStatsFilters {
   if (from) filters.from = from;
   const to = search.get('to');
   if (to) filters.to = to;
-  const rateMode = search.get('rateMode');
-  if (rateMode) filters.rateMode = rateMode as BossStatsFilters['rateMode'];
   return filters;
 }
 
@@ -212,6 +210,23 @@ function hasStrictSameOrigin(request: IncomingMessage): boolean {
   } catch {
     return false;
   }
+}
+
+function decodeImageDataUrl(value: unknown, label: string): Buffer {
+  if (typeof value !== 'string') {
+    throw new AppError(400, 'MISSING_IMAGE', `请选择${label}截图。`);
+  }
+  const imageMatch = value.match(
+    /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/,
+  );
+  if (!imageMatch) {
+    throw new AppError(400, 'INVALID_IMAGE', '截图格式必须是 PNG、JPG 或 WebP。');
+  }
+  const image = Buffer.from(imageMatch[1]!, 'base64');
+  if (image.length === 0 || image.length > 12 * 1024 * 1024) {
+    throw new AppError(400, 'INVALID_IMAGE_SIZE', '截图大小需在 12MB 以内。');
+  }
+  return image;
 }
 
 function decodeId(value: string): string {
@@ -316,6 +331,10 @@ async function handleApi(
     );
     return;
   }
+  if (path === '/api/inventory/consume' && method === 'POST') {
+    sendJson(response, 201, extras.consumeInventory(await readJson(request)));
+    return;
+  }
 
   if (path === '/api/ocr/exp' && method === 'POST') {
     const body = await readJson(request, 24 * 1024 * 1024);
@@ -349,6 +368,50 @@ async function handleApi(
     }
     return;
   }
+  if (path === '/api/ocr/battle' && method === 'POST') {
+    const body = await readJson(request, 24 * 1024 * 1024);
+    const image = decodeImageDataUrl(body.imageDataUrl, ' Battle Analysis ');
+    try {
+      sendJson(response, 200, await ocr.recognizeBattle(image));
+    } catch (error) {
+      throw new AppError(
+        503,
+        'OCR_UNAVAILABLE',
+        error instanceof Error
+          ? `Battle Analysis 识别失败：${error.message}`
+          : 'Battle Analysis 识别失败，请继续手动填写。',
+      );
+    }
+    return;
+  }
+  if (path === '/api/ocr/quantities' && method === 'POST') {
+    const body = await readJson(request, 24 * 1024 * 1024);
+    if (!Array.isArray(body.images) || body.images.length === 0) {
+      throw new AppError(400, 'MISSING_IMAGE', '请提供要识别的背包槽位数量截图。');
+    }
+    if (body.images.length > 60) {
+      throw new AppError(400, 'TOO_MANY_IMAGES', '一次最多识别 60 个槽位数量。');
+    }
+    const images = body.images.map((item, index) =>
+      decodeImageDataUrl(item, `背包槽位 #${index + 1} 数量`),
+    );
+    try {
+      const quantities = await ocr.recognizeQuantities(images);
+      sendJson(response, 200, {
+        quantities,
+        engine: 'Tesseract.js · eng（离线）',
+      });
+    } catch (error) {
+      throw new AppError(
+        503,
+        'OCR_UNAVAILABLE',
+        error instanceof Error
+          ? `背包数量识别失败：${error.message}`
+          : '背包数量识别失败，请手动填写数量。',
+      );
+    }
+    return;
+  }
 
   if (path === '/api/sessions' && method === 'GET') {
     sendJson(response, 200, { sessions: ledger.listSessions() });
@@ -370,6 +433,10 @@ async function handleApi(
     if (method === 'PATCH') {
       const body = await readJson(request);
       sendJson(response, 200, ledger.updateSession(id, body as UpdateSessionInput));
+      return;
+    }
+    if (method === 'DELETE') {
+      sendJson(response, 200, ledger.deleteCompletedSession(id));
       return;
     }
   }
@@ -399,6 +466,9 @@ async function handleApi(
           | number
           | null
           | undefined,
+        solErdaStart: body.solErdaStart as number | null | undefined,
+        solErdaEnd: body.solErdaEnd as number | null | undefined,
+        solErdaClampZero: body.solErdaClampZero === true,
       } satisfies SaveDetailsInput),
     );
     return;
@@ -467,6 +537,37 @@ async function handleApi(
   if (match && method === 'POST') {
     const body = await readJson(request);
     sendJson(response, 200, extras.voidBossRecord(decodeId(match[1]!), body.reason));
+    return;
+  }
+
+  if (path === '/api/instances' && method === 'GET') {
+    sendJson(response, 200, {
+      instances: extras.listForgeInstances(
+        url.searchParams.get('typeId') ?? undefined,
+        url.searchParams.get('includeArchived') === '1',
+      ),
+    });
+    return;
+  }
+  if (path === '/api/instances' && method === 'POST') {
+    sendJson(response, 201, extras.createForgeInstance((await readJson(request)) as never));
+    return;
+  }
+  match = path.match(/^\/api\/instances\/([^/]+)$/);
+  if (match && method === 'PATCH') {
+    sendJson(
+      response,
+      200,
+      extras.updateForgeInstance(decodeId(match[1]!), await readJson(request)),
+    );
+    return;
+  }
+  if (match && method === 'DELETE') {
+    sendJson(
+      response,
+      200,
+      extras.deleteForgeInstance(decodeId(match[1]!)),
+    );
     return;
   }
 

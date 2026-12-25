@@ -29,7 +29,7 @@ import {
 import { Icon } from '../icons.tsx';
 import { formatQuantity } from '../loot.ts';
 import { EmptyState, ErrorBlock, LoadingBlock, useToast } from '../ui.tsx';
-import { parseCountInput } from '../utils.ts';
+import { normalizeCountInput, parseCountInput } from '../utils.ts';
 
 export function GoalsPage({ catalog }: { catalog: CatalogResponse }) {
   const toast = useToast();
@@ -321,7 +321,7 @@ export function GoalsPage({ catalog }: { catalog: CatalogResponse }) {
               autoComplete="off"
               placeholder="例如 100000"
               value={targetInput}
-              onChange={(event) => setTargetInput(event.target.value)}
+              onChange={(event) => setTargetInput(normalizeCountInput(event.target.value))}
             />
           </label>
           <div className="goal-form-actions">

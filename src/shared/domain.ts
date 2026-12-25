@@ -3,20 +3,21 @@ export type ResourceScope = Activity | 'boss';
 export type ResourceKind = 'count' | 'qcoin' | 'exp';
 export type SessionStatus = 'running' | 'pending' | 'completed' | 'void';
 
-export const HUNT_DURATION_LIMIT = 99 * 60 + 59;
+/** 刷怪用时是可选项且不设业务上限，仅受 JavaScript 可表示日期范围约束。 */
+export const HUNT_DURATION_LIMIT = 8_640_000_000_000;
 export const MAX_QUANTITY = Number.MAX_SAFE_INTEGER;
 export const MAX_RATE_DECIMALS = 6;
 export const MAX_FLOOR = 150;
 export const MAX_ROUNDING_STEP = 86_400;
 
-/** 刷怪结束后补录实际用时，分钟最多两位，即 0–99 分钟。 */
+/** 刷怪结束后可补录实际用时；留空表示未记录，不存在 99 分钟等业务上限。 */
 export function validateHuntDuration(value: number): void {
   if (!Number.isInteger(value) || value <= 0) {
-    throw new RuleError('刷怪实际用时必须是正整数秒。', 'INVALID_DURATION');
+    throw new RuleError('刷怪实际用时（可选）必须是正整数秒。', 'INVALID_DURATION');
   }
   if (value > HUNT_DURATION_LIMIT) {
     throw new RuleError(
-      '刷怪实际用时最多填写 99 分 59 秒。',
+      '刷怪实际用时超出可记录范围。',
       'DURATION_LIMIT',
     );
   }

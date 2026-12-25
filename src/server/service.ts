@@ -64,10 +64,12 @@ import {
   upgradeCatalogToV5,
   upgradeCatalogToV6,
   upgradeCatalogToV7,
+  upgradeCatalogToV8,
   ensureForgeCatalog,
 } from './seed.ts';
 
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.5.0';
+const BACKUP_VERSION = 7;
 const AUTO_BACKUP_RETENTION = 20;
 
 export class AppError extends Error {
@@ -133,6 +135,8 @@ interface SessionRow {
   effective_seconds: number | null;
   monster_kills: number | null;
   dismantle_total_single_qcoin: number | null;
+  sol_erda_start_quantity: number | null;
+  sol_erda_end_quantity: number | null;
   inventory_applied: number;
   loadout_slot: number | null;
   loadout_name: string | null;
@@ -1068,6 +1072,12 @@ export class Ledger {
       monsterKills: row.monster_kills,
       dismantleTotalSingleQcoin: row.dismantle_total_single_qcoin,
       dismantledQcoin: null,
+      solErdaStart: row.sol_erda_start_quantity,
+      solErdaEnd: row.sol_erda_end_quantity,
+      solErdaGain:
+        row.sol_erda_start_quantity === null || row.sol_erda_end_quantity === null
+          ? null
+          : Math.max(0, row.sol_erda_end_quantity - row.sol_erda_start_quantity),
       inventoryApplied: Boolean(row.inventory_applied),
       loadout:
         row.loadout_slot !== null && row.loadout_name !== null
@@ -1274,19 +1284,19 @@ export class Ledger {
     fallback: { kills: number | null; dismantle: number | null },
     directSingleQcoin: number,
   ): { kills: number | null; dismantle: number | null } {
-    if (activity !== 'hunt') {
-      if (
-        (killsValue !== undefined && killsValue !== null) ||
-        (dismantleValue !== undefined && dismantleValue !== null)
-      ) {
-        this.fail(400, 'HUNT_ONLY_DETAIL', '击杀数量和分解 Q币只适用于刷怪记录。');
-      }
-      return { kills: null, dismantle: null };
+    if (
+      activity !== 'hunt' &&
+      killsValue !== undefined &&
+      killsValue !== null
+    ) {
+      this.fail(400, 'HUNT_ONLY_DETAIL', '击杀数量只适用于刷怪记录。');
     }
     const kills =
-      killsValue === undefined
-        ? fallback.kills
-        : this.optionalNonNegativeInt(killsValue, '击杀数量');
+      activity === 'hunt'
+        ? killsValue === undefined
+          ? fallback.kills
+          : this.optionalNonNegativeInt(killsValue, '击杀数量')
+        : null;
     const dismantle =
       dismantleValue === undefined
         ? fallback.dismantle
@@ -1302,6 +1312,129 @@ export class Ledger {
       );
     }
     return { kills, dismantle };
+  }
+
+  /**
+   * 索尔艾尔达碎片差值录入：开始/结束都必须是非负整数；结束小于开始时默认拒绝，
+   * 仅当玩家明确确认按 0 处理时才允许保存（本局推导获取记 0，不写负数）。
+   */
+  private normalizeSolErda(
+    input: {
+      solErdaStart?: unknown;
+      solErdaEnd?: unknown;
+      solErdaClampZero?: unknown;
+    },
+    fallback: { start: number | null; end: number | null },
+  ): { start: number | null; end: number | null } {
+    const provided =
+      input.solErdaStart !== undefined || input.solErdaEnd !== undefined;
+    if (!provided) return { ...fallback };
+    const startValue =
+      input.solErdaStart === undefined ? fallback.start : input.solErdaStart;
+    const endValue = input.solErdaEnd === undefined ? fallback.end : input.solErdaEnd;
+    if (startValue === null && endValue === null) {
+      return { start: null, end: null };
+    }
+    if (startValue === null || endValue === null) {
+      this.fail(
+        400,
+        'SOL_ERDA_PAIR_REQUIRED',
+        '索尔艾尔达碎片差值需要同时填写开始前数量和结束后数量。',
+      );
+    }
+    if (
+      typeof startValue !== 'number' ||
+      !Number.isSafeInteger(startValue) ||
+      startValue < 0 ||
+      startValue > MAX_QUANTITY ||
+      typeof endValue !== 'number' ||
+      !Number.isSafeInteger(endValue) ||
+      endValue < 0 ||
+      endValue > MAX_QUANTITY
+    ) {
+      this.fail(
+        400,
+        'INVALID_SOL_ERDA_QUANTITY',
+        '索尔艾尔达碎片的开始前数量与结束后数量都必须是非负整数。',
+      );
+    }
+    if (endValue < startValue && input.solErdaClampZero !== true) {
+      this.fail(
+        400,
+        'SOL_ERDA_DECREASED',
+        '索尔艾尔达碎片结束数量小于开始数量（可能中途使用过）。请手动修正结束数量，或选择按 0 处理。',
+      );
+    }
+    return { start: startValue, end: endValue };
+  }
+
+  /** 按当前会话的开始/结束数量，把索尔艾尔达碎片的本局获取写入掉落行（0 也明确记录）。 */
+  private withSolErdaDerived(
+    session: SessionRow,
+    rows: NormalizedLoot[],
+  ): NormalizedLoot[] {
+    if (
+      session.sol_erda_start_quantity === null ||
+      session.sol_erda_end_quantity === null
+    ) {
+      return rows;
+    }
+    const resource = this.db
+      .prepare("SELECT name FROM resources WHERE id = 'sol-erda-fragment'")
+      .get() as unknown as { name: string } | undefined;
+    const filtered = rows.filter(
+      (row) => row.resourceId !== 'sol-erda-fragment',
+    );
+    if (!resource) return filtered;
+    const gain = Math.max(
+      0,
+      session.sol_erda_end_quantity - session.sol_erda_start_quantity,
+    );
+    return [
+      ...filtered,
+      {
+        resourceId: 'sol-erda-fragment',
+        variantId: null,
+        quantity: gain,
+        faceValueSnapshot: null,
+        normalizedQuantity: gain,
+        resourceName: resource.name,
+        variantLabel: null,
+      },
+    ];
+  }
+
+  private isSolErdaDelta(session: SessionRow): boolean {
+    return (
+      session.sol_erda_start_quantity !== null &&
+      session.sol_erda_end_quantity !== null
+    );
+  }
+
+  private setInventoryQuantity(
+    resourceId: string,
+    variantId: string | null,
+    quantity: number,
+  ): void {
+    if (!Number.isSafeInteger(quantity) || quantity < 0) {
+      this.fail(409, 'INVENTORY_INSUFFICIENT', '现有资源不足，本次操作未能保存。');
+    }
+    const current = this.db
+      .prepare('SELECT id FROM inventory WHERE resource_id = ? AND variant_id IS ?')
+      .get(resourceId, variantId) as unknown as { id: number } | undefined;
+    const nowIso = this.nowIso();
+    if (current) {
+      this.db
+        .prepare('UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?')
+        .run(quantity, nowIso, current.id);
+    } else if (quantity > 0) {
+      this.db
+        .prepare(
+          `INSERT INTO inventory (resource_id, variant_id, quantity, percent_millionths, updated_at)
+           VALUES (?, ?, ?, NULL, ?)`,
+        )
+        .run(resourceId, variantId, quantity, nowIso);
+    }
   }
 
   createSession(input: CreateSessionInput): SessionView {
@@ -1348,6 +1481,7 @@ export class Ledger {
     }
     const note = this.noteText(input.note);
     const loadout = this.loadoutSnapshotFor(input.loadoutSlot);
+    const solErda = this.normalizeSolErda(input, { start: null, end: null });
     const now = this.now();
     const nowIso = new Date(now).toISOString();
     const id = randomUUID();
@@ -1368,21 +1502,21 @@ export class Ledger {
     if (activity === 'hunt') {
       const choice = this.activeHuntChoice(input.sceneId, input.modeId);
       ({ sceneId, sceneName, modeId, modeName } = choice);
-      if (typeof input.durationSeconds !== 'number') {
-        this.fail(
-          400,
-          'MISSING_HUNT_DURATION',
-          '刷怪记录需要在结束后填写本局实际用时。',
-        );
+      // 多次刷怪汇总不强制填写实际用时；留空记录为未记录，也不再设 99 分钟上限。
+      if (input.durationSeconds !== undefined && input.durationSeconds !== null) {
+        try {
+          validateHuntDuration(input.durationSeconds);
+        } catch (error) {
+          if (error instanceof RuleError) this.fail(400, error.code, error.message);
+          throw error;
+        }
+        actualMs = input.durationSeconds * 1000;
+        const started = now - actualMs;
+        if (!Number.isFinite(started) || Number.isNaN(new Date(started).getTime())) {
+          this.fail(400, 'INVALID_DURATION', '刷怪实际用时超出可表示范围。');
+        }
+        startedAt = new Date(started).toISOString();
       }
-      try {
-        validateHuntDuration(input.durationSeconds);
-      } catch (error) {
-        if (error instanceof RuleError) this.fail(400, error.code, error.message);
-        throw error;
-      }
-      actualMs = input.durationSeconds * 1000;
-      startedAt = new Date(now - actualMs).toISOString();
       endedAt = nowIso;
       status = 'pending';
       const extras = this.validateHuntExtras(
@@ -1408,13 +1542,14 @@ export class Ledger {
       if (input.durationSeconds !== undefined && input.durationSeconds !== null) {
         this.fail(400, 'DURATION_NOT_ALLOWED', '爬塔计时不需要预先填写时长。');
       }
-      this.validateHuntExtras(
+      const extras = this.validateHuntExtras(
         activity,
         input.monsterKills,
         input.dismantleTotalSingleQcoin,
         { kills: null, dismantle: null },
         0,
       );
+      dismantle = extras.dismantle;
       status = 'running';
     }
 
@@ -1424,9 +1559,10 @@ export class Ledger {
           (id, activity, scene_id, scene_name, mode_id, mode_name, floor_start, floor_end,
            rounding_step_seconds, rate_decimals, started_at, ended_at, actual_ms, status, note,
            monster_kills, dismantle_total_single_qcoin,
+           sol_erda_start_quantity, sol_erda_end_quantity,
            loadout_slot, loadout_name, loadout_note, loadout_panel_value, loadout_drop_rate_bp,
            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -1446,6 +1582,8 @@ export class Ledger {
         note,
         kills,
         dismantle,
+        solErda.start,
+        solErda.end,
         loadout.slot,
         loadout.name,
         loadout.note,
@@ -1454,6 +1592,12 @@ export class Ledger {
         nowIso,
         nowIso,
       );
+    if (solErda.start !== null) {
+      this.writeLoot(
+        id,
+        this.withSolErdaDerived(this.sessionRow(id)!, []),
+      );
+    }
     return this.getSession(id);
   }
 
@@ -1699,10 +1843,7 @@ export class Ledger {
         row.resourceId === 'qcoin' ? row.quantity : row.normalizedQuantity;
       add(row.resourceId, row.variantId, quantity);
     }
-    if (
-      session.activity === 'hunt' &&
-      session.dismantle_total_single_qcoin !== null
-    ) {
+    if (session.dismantle_total_single_qcoin !== null) {
       add(
         'qcoin',
         'qcoin-1',
@@ -1766,9 +1907,21 @@ export class Ledger {
     if (session.status === 'void') {
       this.fail(409, 'SESSION_VOID', '已作废的记录不能再修改。');
     }
-    const rows = this.withPreservedOrphans(
+    const solErda = this.normalizeSolErda(input, {
+      start: session.sol_erda_start_quantity,
+      end: session.sol_erda_end_quantity,
+    });
+    const baseRows = this.withPreservedOrphans(
       id,
       this.normalizeLoot(session, input.entries),
+    );
+    const rows = this.withSolErdaDerived(
+      {
+        ...session,
+        sol_erda_start_quantity: solErda.start,
+        sol_erda_end_quantity: solErda.end,
+      },
+      baseRows,
     );
     const extras = this.validateHuntExtras(
       session.activity,
@@ -1785,10 +1938,18 @@ export class Ledger {
       this.db
         .prepare(
           `UPDATE sessions
-           SET monster_kills = ?, dismantle_total_single_qcoin = ?, updated_at = ?
+           SET monster_kills = ?, dismantle_total_single_qcoin = ?, updated_at = ?,
+               sol_erda_start_quantity = ?, sol_erda_end_quantity = ?
            WHERE id = ?`,
         )
-        .run(extras.kills, extras.dismantle, this.nowIso(), id);
+        .run(
+          extras.kills,
+          extras.dismantle,
+          this.nowIso(),
+          solErda.start,
+          solErda.end,
+          id,
+        );
     });
     return this.getSession(id);
   }
@@ -1840,17 +2001,19 @@ export class Ledger {
         throw error;
       }
     }
-    if (session.actual_ms === null) {
-      this.fail(409, 'MISSING_ACTUAL_TIME', '这一局缺少结束时间，请重新结束计时。');
+    if (session.actual_ms === null && session.activity === 'tower') {
+      this.fail(409, 'MISSING_ACTUAL_TIME', '这次爬塔缺少结束时间，请重新结束计时。');
     }
-    let effective: number;
-    try {
-      effective = effectiveSeconds(session.actual_ms, session.rounding_step_seconds);
-    } catch (error) {
-      if (error instanceof RuleError) this.fail(400, error.code, error.message);
-      throw error;
+    let effective: number | null = null;
+    if (session.actual_ms !== null) {
+      try {
+        effective = effectiveSeconds(session.actual_ms, session.rounding_step_seconds);
+      } catch (error) {
+        if (error instanceof RuleError) this.fail(400, error.code, error.message);
+        throw error;
+      }
     }
-    if (effective <= 0) {
+    if (session.activity === 'tower' && (effective === null || effective <= 0)) {
       this.fail(
         400,
         'ZERO_EFFECTIVE_DURATION',
@@ -1861,7 +2024,6 @@ export class Ledger {
     const nowIso = this.nowIso();
     const rows = this.readNormalizedLootRows(id);
     if (
-      session.activity === 'hunt' &&
       session.dismantle_total_single_qcoin !== null &&
       session.dismantle_total_single_qcoin < this.directSingleQcoin(rows)
     ) {
@@ -1876,8 +2038,15 @@ export class Ledger {
       { resourceId: string; variantId: string | null; quantity: number }
     >();
     const after = this.runGainVector(session, rows);
+    const solDelta = this.isSolErdaDelta(session);
+    const solEnd = session.sol_erda_end_quantity;
+    if (solDelta) after.delete(this.gainKey('sol-erda-fragment', null));
     this.transaction(() => {
       this.applyInventoryGains(before, after);
+      if (solDelta && solEnd !== null) {
+        // 差值模式：确认后现有资源同步为结束数量，而不是只累加推导获取。
+        this.setInventoryQuantity('sol-erda-fragment', null, solEnd);
+      }
       this.db
         .prepare(
           `UPDATE sessions
@@ -1978,6 +2147,45 @@ export class Ledger {
       this.fail(409, 'SESSION_VOID', '已作废的记录不能再修改。');
     }
     const values = this.normalizeSessionSettings(session, input);
+    const solErda = this.normalizeSolErda(input, {
+      start: session.sol_erda_start_quantity,
+      end: session.sol_erda_end_quantity,
+    });
+    let actualMs = session.actual_ms;
+    let endedAt = session.ended_at;
+    if (input.durationSeconds !== undefined) {
+      if (session.status !== 'pending') {
+        this.fail(
+          409,
+          'DURATION_REQUIRES_PENDING',
+          '只有待确认记录可以在结算前按截图校验后的用时修正；已完成记录请使用“修正记录”。',
+        );
+      }
+      const duration = input.durationSeconds;
+      if (duration === null) {
+        if (session.activity !== 'hunt') {
+          this.fail(400, 'INVALID_DURATION', '爬塔记录必须保留实际用时。');
+        }
+        actualMs = null;
+      } else {
+        if (
+          typeof duration !== 'number' ||
+          !Number.isSafeInteger(duration) ||
+          duration <= 0
+        ) {
+          this.fail(400, 'INVALID_DURATION', '实际用时必须是大于 0 的整数秒。');
+        }
+        if (session.activity === 'hunt' && duration > HUNT_DURATION_LIMIT) {
+          this.fail(400, 'DURATION_LIMIT', '刷怪实际用时超出可记录范围。');
+        }
+        actualMs = duration * 1000;
+        const end = Date.parse(session.started_at) + actualMs;
+        if (!Number.isFinite(end) || Number.isNaN(new Date(end).getTime())) {
+          this.fail(400, 'INVALID_DURATION', '修正后的总用时超出可表示范围。');
+        }
+        endedAt = new Date(end).toISOString();
+      }
+    }
     const extras = this.validateHuntExtras(
       session.activity,
       input.monsterKills,
@@ -1988,30 +2196,44 @@ export class Ledger {
       },
       this.directSingleQcoin(this.readNormalizedLootRows(id)),
     );
-    this.db
-      .prepare(
-        `UPDATE sessions SET
-          rounding_step_seconds = ?, rate_decimals = ?, note = ?,
-          scene_id = ?, scene_name = ?, mode_id = ?, mode_name = ?,
-          floor_start = ?, floor_end = ?, monster_kills = ?,
-          dismantle_total_single_qcoin = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        values.step,
-        values.decimals,
-        values.note,
-        values.sceneId,
-        values.sceneName,
-        values.modeId,
-        values.modeName,
-        values.floorStart,
-        values.floorEnd,
-        extras.kills,
-        extras.dismantle,
-        this.nowIso(),
-        id,
-      );
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE sessions SET
+            rounding_step_seconds = ?, rate_decimals = ?, note = ?,
+            scene_id = ?, scene_name = ?, mode_id = ?, mode_name = ?,
+            floor_start = ?, floor_end = ?, monster_kills = ?,
+            dismantle_total_single_qcoin = ?, updated_at = ?,
+            sol_erda_start_quantity = ?, sol_erda_end_quantity = ?,
+            actual_ms = ?, ended_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          values.step,
+          values.decimals,
+          values.note,
+          values.sceneId,
+          values.sceneName,
+          values.modeId,
+          values.modeName,
+          values.floorStart,
+          values.floorEnd,
+          extras.kills,
+          extras.dismantle,
+          this.nowIso(),
+          solErda.start,
+          solErda.end,
+          actualMs,
+          endedAt,
+          id,
+        );
+      if (input.solErdaStart !== undefined || input.solErdaEnd !== undefined) {
+        this.writeLoot(
+          id,
+          this.withSolErdaDerived(this.sessionRow(id)!, this.readNormalizedLootRows(id)),
+        );
+      }
+    });
     return this.getSession(id);
   }
 
@@ -2025,6 +2247,10 @@ export class Ledger {
     const reason = this.reasonText(input.reason);
     const before = this.viewSession(session);
     const values = this.normalizeSessionSettings(session, input);
+    const solErda = this.normalizeSolErda(input, {
+      start: session.sol_erda_start_quantity,
+      end: session.sol_erda_end_quantity,
+    });
     const oldRows = this.readNormalizedLootRows(id);
     let rows: NormalizedLoot[] = oldRows;
     if (input.entries !== undefined) {
@@ -2033,6 +2259,14 @@ export class Ledger {
         this.normalizeLoot(session, input.entries),
       );
     }
+    rows = this.withSolErdaDerived(
+      {
+        ...session,
+        sol_erda_start_quantity: solErda.start,
+        sol_erda_end_quantity: solErda.end,
+      },
+      rows,
+    );
     const extras = this.validateHuntExtras(
       session.activity,
       input.monsterKills,
@@ -2055,46 +2289,54 @@ export class Ledger {
     let endedAt = session.ended_at;
     if (input.durationSeconds !== undefined) {
       const duration = input.durationSeconds;
-      if (
-        typeof duration !== 'number' ||
-        !Number.isSafeInteger(duration) ||
-        duration <= 0
-      ) {
-        this.fail(400, 'INVALID_DURATION', '修正后的实际用时必须是大于 0 的整数秒。');
+      if (duration === null) {
+        if (session.activity !== 'hunt') {
+          this.fail(400, 'INVALID_DURATION', '爬塔记录必须保留实际用时。');
+        }
+        actualMs = null;
+      } else {
+        if (
+          typeof duration !== 'number' ||
+          !Number.isSafeInteger(duration) ||
+          duration <= 0
+        ) {
+          this.fail(400, 'INVALID_DURATION', '修正后的实际用时必须是大于 0 的整数秒。');
+        }
+        if (session.activity === 'hunt' && duration > HUNT_DURATION_LIMIT) {
+          this.fail(
+            400,
+            'DURATION_LIMIT',
+            '刷怪实际用时超出可记录范围。',
+          );
+        }
+        actualMs = duration * 1000;
+        const end = Date.parse(session.started_at) + actualMs;
+        if (!Number.isFinite(end) || Number.isNaN(new Date(end).getTime())) {
+          this.fail(400, 'INVALID_DURATION', '修正后的总用时超出可表示范围。');
+        }
+        endedAt = new Date(end).toISOString();
       }
-      if (session.activity === 'hunt' && duration > HUNT_DURATION_LIMIT) {
-        this.fail(
-          400,
-          'DURATION_LIMIT',
-          '刷怪实际用时最多填写 99 分 59 秒。',
-        );
-      }
-      actualMs = duration * 1000;
-      const end = Date.parse(session.started_at) + actualMs;
-      if (!Number.isFinite(end) || !Number.isFinite(new Date(end).getTime())) {
-        this.fail(400, 'INVALID_DURATION', '修正后的总用时超出可表示范围。');
-      }
-      endedAt = new Date(end).toISOString();
     }
     if (
-      actualMs === null ||
-      !Number.isFinite(actualMs) ||
-      actualMs <= 0
+      session.activity === 'tower' &&
+      (actualMs === null || !Number.isFinite(actualMs) || actualMs <= 0)
     ) {
       this.fail(
         400,
         'MISSING_ACTUAL_TIME',
-        '这一局缺少实际用时，请在修正时填写总用时。',
+        '这次爬塔缺少实际用时，请在修正时填写总用时。',
       );
     }
-    let effective: number;
-    try {
-      effective = effectiveSeconds(actualMs, values.step);
-    } catch (error) {
-      if (error instanceof RuleError) this.fail(400, error.code, error.message);
-      throw error;
+    let effective: number | null = null;
+    if (actualMs !== null && Number.isFinite(actualMs) && actualMs > 0) {
+      try {
+        effective = effectiveSeconds(actualMs, values.step);
+      } catch (error) {
+        if (error instanceof RuleError) this.fail(400, error.code, error.message);
+        throw error;
+      }
     }
-    if (effective <= 0) {
+    if (session.activity === 'tower' && (effective === null || effective <= 0)) {
       this.fail(
         400,
         'ZERO_EFFECTIVE_DURATION',
@@ -2103,12 +2345,6 @@ export class Ledger {
     }
     this.writeAutoBackup('correction');
     const nowIso = this.nowIso();
-    const beforeGains = session.inventory_applied
-      ? this.runGainVector(session, oldRows)
-      : new Map<
-          string,
-          { resourceId: string; variantId: string | null; quantity: number }
-        >();
     let after: SessionView | null = null;
     this.transaction(() => {
       this.db
@@ -2118,7 +2354,8 @@ export class Ledger {
             scene_id = ?, scene_name = ?, mode_id = ?, mode_name = ?,
             floor_start = ?, floor_end = ?, monster_kills = ?,
             dismantle_total_single_qcoin = ?, actual_ms = ?, ended_at = ?,
-            effective_seconds = ?, updated_at = ?
+            effective_seconds = ?, updated_at = ?,
+            sol_erda_start_quantity = ?, sol_erda_end_quantity = ?
            WHERE id = ?`,
         )
         .run(
@@ -2137,12 +2374,54 @@ export class Ledger {
           endedAt,
           effective,
           nowIso,
+          solErda.start,
+          solErda.end,
           id,
         );
-      if (rows) this.writeLoot(id, rows);
+      this.writeLoot(id, rows);
       const updated = this.sessionRow(id)!;
       if (session.inventory_applied) {
-        this.applyInventoryGains(beforeGains, this.runGainVector(updated, rows));
+        const solKey = this.gainKey('sol-erda-fragment', null);
+        const beforeGains = this.runGainVector(session, oldRows);
+        const afterGains = this.runGainVector(updated, rows);
+        const oldSolGain = beforeGains.get(solKey)?.quantity ?? 0;
+        const newSolGain = afterGains.get(solKey)?.quantity ?? 0;
+        const oldDelta = this.isSolErdaDelta(session);
+        const newDelta = this.isSolErdaDelta(updated);
+        // 差值模式在结算时把碎片库存“同步为结束数量”；修正时只按结束数量的贡献差额调整。
+        beforeGains.delete(solKey);
+        afterGains.delete(solKey);
+        this.applyInventoryGains(beforeGains, afterGains);
+        const beforeContribution = oldDelta
+          ? (session.sol_erda_end_quantity ?? 0)
+          : oldSolGain;
+        const afterContribution = newDelta
+          ? (updated.sol_erda_end_quantity ?? 0)
+          : newSolGain;
+        if (beforeContribution !== afterContribution) {
+          this.applyInventoryGains(
+            new Map([
+              [
+                solKey,
+                {
+                  resourceId: 'sol-erda-fragment',
+                  variantId: null,
+                  quantity: beforeContribution,
+                },
+              ],
+            ]),
+            new Map([
+              [
+                solKey,
+                {
+                  resourceId: 'sol-erda-fragment',
+                  variantId: null,
+                  quantity: afterContribution,
+                },
+              ],
+            ]),
+          );
+        }
       }
       after = this.viewSession(updated);
       this.db
@@ -2159,6 +2438,43 @@ export class Ledger {
         );
     });
     return this.getSession(id);
+  }
+
+  /**
+   * 删除已完成的一局：不物理删除，只把记录归档为作废并回滚它写入的库存。
+   * 所有库存变化和状态更新在同一事务内；库存不足时整笔失败且记录保持已完成。
+   */
+  deleteCompletedSession(id: string): { deleted: true; session: SessionView } {
+    this.reconcileTimers();
+    const session = this.sessionRow(id);
+    if (!session) this.fail(404, 'SESSION_NOT_FOUND', '找不到这一局记录。');
+    if (session.status === 'void' && session.inventory_applied === 0) {
+      return { deleted: true, session: this.viewSession(session) };
+    }
+    if (session.status !== 'completed') {
+      this.fail(409, 'NOT_COMPLETED', '只有已完成记录可以删除并回滚现有资源。');
+    }
+    const rows = this.readNormalizedLootRows(id);
+    const gains = session.inventory_applied
+      ? this.runGainVector(session, rows)
+      : new Map<
+          string,
+          { resourceId: string; variantId: string | null; quantity: number }
+        >();
+    this.writeAutoBackup('delete');
+    const nowIso = this.nowIso();
+    this.transaction(() => {
+      if (gains.size > 0) this.applyInventoryGains(gains, new Map());
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET status = 'void', inventory_applied = 0, void_reason = ?,
+               voided_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'completed'`,
+        )
+        .run('已删除记录；记录快照保留为作废，已写入的现有资源已回滚。', nowIso, nowIso, id);
+    });
+    return { deleted: true, session: this.getSession(id) };
   }
 
   voidSession(id: string, reasonValue: unknown): SessionView {
@@ -2867,7 +3183,7 @@ export class Ledger {
       .map((name) => {
         try {
           const info = statSync(join(directory, name));
-          const match = name.match(/^auto-before-(finalize|correction|restore)-/);
+          const match = name.match(/^auto-before-(finalize|correction|restore|delete)-/);
           return {
             name,
             size: info.size,
@@ -2914,7 +3230,7 @@ export class Ledger {
     }
   }
 
-  private writeAutoBackup(kind: 'finalize' | 'correction' | 'restore'): void {
+  private writeAutoBackup(kind: 'finalize' | 'correction' | 'restore' | 'delete'): void {
     const directory = this.getBackupDirectory();
     mkdirSync(directory, { recursive: true });
     const stamp = new Date(this.now()).toISOString().replace(/[:.]/g, '-');
@@ -2942,7 +3258,7 @@ export class Ledger {
     }
     return {
       format: 'gmsrq-backup',
-      version: 4,
+      version: BACKUP_VERSION,
       exportedAt: new Date(this.now()).toISOString(),
       appVersion: this.appVersion,
       data,
@@ -2956,6 +3272,120 @@ export class Ledger {
     return columns.map((column) => column.name);
   }
 
+  /**
+   * 旧备份没有实例表。恢复前按备份内的旧强化记录补出类型、默认实例和 instance_id，
+   * 这样仍然可以用当前带 NOT NULL/外键约束的表结构读取 v1–v4 备份。
+   */
+  private restoreDataForV5(
+    data: Record<string, unknown>,
+    version: number,
+  ): Record<string, Record<string, unknown>[]> {
+    const copy: Record<string, Record<string, unknown>[]> = {};
+    for (const table of DB_TABLES) {
+      const rows = data[table];
+      copy[table] = Array.isArray(rows)
+        ? rows.map((row) => ({ ...(row as LooseRow) }))
+        : [];
+    }
+    if (version >= 6) return copy;
+    const archiveHologramInstances = () => {
+      const hologramIds = new Set(
+        (copy.equipment_items ?? [])
+          .filter((item) => Number(item.is_hologram ?? 0) === 1)
+          .map((item) => String(item.id)),
+      );
+      for (const instance of copy.equipment_instances ?? []) {
+        if (hologramIds.has(String(instance.type_id))) instance.archived = 1;
+      }
+    };
+    if (version === 5) {
+      // v5 的全息强化记录仍引用自动生成的备件；v6 起统一不进入备件层。
+      for (const record of copy.forge_records ?? []) {
+        if (Number(record.is_hologram ?? 0) === 1) record.instance_id = null;
+      }
+      archiveHologramInstances();
+      return copy;
+    }
+
+    const equipment = copy.equipment_items ?? [];
+    const records = copy.forge_records ?? [];
+    const removedNames = new Set([
+      '永恒混沌漆黑饰品箱',
+      '辉耀箱子：上四',
+      '辉耀箱子：下三',
+      '诺斯的花卉宝石',
+    ]);
+    const byId = new Map<string, LooseRow>();
+    for (const item of equipment) {
+      if (removedNames.has(String(item.name ?? ''))) item.is_consumable = 1;
+      byId.set(String(item.id), item);
+    }
+    const groups = new Map<string, LooseRow[]>();
+    for (const record of records) {
+      const typeId = String(record.equipment_id ?? '');
+      if (!byId.has(typeId)) {
+        const created = String(record.created_at ?? '1970-01-01T00:00:00.000Z');
+        const updated = String(record.updated_at ?? created);
+        const restored: LooseRow = {
+          id: typeId,
+          name: String(record.equipment_name ?? typeId),
+          cost_resource_id:
+            record.resource_id === 'mapae-fragment' ? 'mapae-fragment' : 'qcoin',
+          is_hologram: record.is_hologram ?? 0,
+          is_custom: 1,
+          image: record.equipment_image ?? null,
+          created_at: created,
+          updated_at: updated,
+          is_consumable: 0,
+          archived_at: updated,
+        };
+        equipment.push(restored);
+        byId.set(typeId, restored);
+      }
+      const list = groups.get(typeId) ?? [];
+      list.push(record);
+      groups.set(typeId, list);
+    }
+    const instances: LooseRow[] = [];
+    for (const [typeId, typeRecords] of groups) {
+      const type = byId.get(typeId)!;
+      const instanceId = `legacy-${typeId}-1`;
+      instances.push({
+        id: instanceId,
+        type_id: typeId,
+        label: `${String(type.name ?? typeId)} #1`,
+        seq: 1,
+        status: 'in_use',
+        current_star: 0,
+        potential_tier: '',
+        note: '',
+        archived:
+          Number(type.is_consumable ?? 0) === 1 || type.archived_at != null ? 1 : 0,
+        created_at: typeRecords.reduce(
+          (min, record) =>
+            String(record.created_at ?? '') < min
+              ? String(record.created_at ?? '')
+              : min,
+          String(typeRecords[0]?.created_at ?? '1970-01-01T00:00:00.000Z'),
+        ),
+        updated_at: typeRecords.reduce(
+          (max, record) =>
+            String(record.updated_at ?? '') > max
+              ? String(record.updated_at ?? '')
+              : max,
+          String(typeRecords[0]?.updated_at ?? '1970-01-01T00:00:00.000Z'),
+        ),
+      });
+      for (const record of typeRecords) record.instance_id = instanceId;
+    }
+    for (const record of copy.forge_records ?? []) {
+      if (Number(record.is_hologram ?? 0) === 1) record.instance_id = null;
+    }
+    copy.equipment_instances = instances;
+    archiveHologramInstances();
+    return copy;
+  }
+
   restoreBackup(parsed: unknown): { restored: true; counts: Record<string, number> } {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       this.fail(400, 'INVALID_BACKUP', '这不是有效的 Quanah Tracker 备份文件。');
@@ -2963,7 +3393,13 @@ export class Ledger {
     const backup = parsed as Partial<BackupFile>;
     if (
       backup.format !== 'gmsrq-backup' ||
-      (backup.version !== 1 && backup.version !== 2 && backup.version !== 3 && backup.version !== 4)
+      (backup.version !== 1 &&
+        backup.version !== 2 &&
+        backup.version !== 3 &&
+        backup.version !== 4 &&
+        backup.version !== 5 &&
+        backup.version !== 6 &&
+        backup.version !== 7)
     ) {
       this.fail(400, 'UNSUPPORTED_BACKUP', '备份格式或版本不受支持。');
     }
@@ -2979,7 +3415,10 @@ export class Ledger {
             table === 'boss_loot_entries' ||
             table === 'equipment_items' ||
             table === 'forge_records' ||
-            table === 'forge_nodes'));
+            table === 'forge_nodes')) ||
+        (backup.version < 5 &&
+          (table === 'inventory_consumptions' || table === 'equipment_instances')) ||
+        (backup.version < 6 && table === 'inventory_exchanges');
       if (rows === undefined && optionalOldTable) continue;
       if (!Array.isArray(rows)) {
         this.fail(400, 'INVALID_BACKUP', `备份缺少 ${table} 数据。`);
@@ -2990,6 +3429,10 @@ export class Ledger {
         }
       }
     }
+    const restoreData = this.restoreDataForV5(
+      backup.data as Record<string, unknown>,
+      backup.version!,
+    );
     // 先写自动备份，再在单一事务中替换全部表。任何约束或校验失败都会回滚。
     this.writeAutoBackup('restore');
 
@@ -3002,8 +3445,7 @@ export class Ledger {
         this.db.exec('DELETE FROM sqlite_sequence');
         for (const table of DB_TABLES) {
           const allowed = new Set(this.tableColumns(table));
-          const rows = ((backup.data as Record<string, unknown>)[table] ??
-            []) as LooseRow[];
+          const rows = (restoreData[table] ?? []) as LooseRow[];
           counts[table] = rows.length;
           for (const row of rows) {
             const keys = Object.keys(row);
@@ -3038,6 +3480,7 @@ export class Ledger {
         ensureForgeCatalog(this.db, new Date(this.now()).toISOString());
         upgradeCatalogToV6(this.db, new Date(this.now()).toISOString());
         upgradeCatalogToV7(this.db, new Date(this.now()).toISOString());
+        upgradeCatalogToV8(this.db, new Date(this.now()).toISOString());
         purgeRemovedResources(this.db);
         normalizeTowerFloorStarts(this.db);
         const fkProblems = this.db.prepare('PRAGMA foreign_key_check').all();

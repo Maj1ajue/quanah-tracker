@@ -116,6 +116,11 @@ export interface SessionView {
   monsterKills: number | null;
   dismantleTotalSingleQcoin: number | null;
   dismantledQcoin: number | null;
+  /** 索尔艾尔达碎片本局开始前 / 结束后的数量；两者都记录时启用差值推导。 */
+  solErdaStart: number | null;
+  solErdaEnd: number | null;
+  /** 本局推导获取 = max(0, 结束 − 开始)；未启用差值时为 null。 */
+  solErdaGain: number | null;
   inventoryApplied: boolean;
   loadout: LoadoutSnapshotView | null;
   status: SessionStatus;
@@ -141,13 +146,17 @@ export interface CreateSessionInput {
   modeId?: string | null;
   floorStart?: number | null;
   floorEnd?: number | null;
-  /** 刷怪结束后的实际用时；爬塔计时不需要填写。 */
-  durationSeconds?: number;
+  /** 刷怪结束后的可选实际用时（不强制、不设业务上限）；爬塔计时不需要填写。 */
+  durationSeconds?: number | null;
   roundingStepSeconds?: number;
   rateDecimals?: number;
   note?: string;
   monsterKills?: number | null;
   dismantleTotalSingleQcoin?: number | null;
+  solErdaStart?: number | null;
+  solErdaEnd?: number | null;
+  /** 结束小于开始时，玩家已确认按 0 获取处理。 */
+  solErdaClampZero?: boolean;
   loadoutSlot?: number | null;
 }
 
@@ -161,18 +170,26 @@ export interface UpdateSessionInput {
   note?: string;
   monsterKills?: number | null;
   dismantleTotalSingleQcoin?: number | null;
+  solErdaStart?: number | null;
+  solErdaEnd?: number | null;
+  solErdaClampZero?: boolean;
+  /** 待确认记录可按 OCR 校验后的用时修正；刷怪留空 / null 表示清除可选计时。 */
+  durationSeconds?: number | null;
 }
 
 export interface CorrectionInput extends UpdateSessionInput {
   reason: string;
   entries?: LootEntryInput[];
-  durationSeconds?: number;
+  durationSeconds?: number | null;
 }
 
 export interface SaveDetailsInput {
   entries: LootEntryInput[];
   monsterKills?: number | null;
   dismantleTotalSingleQcoin?: number | null;
+  solErdaStart?: number | null;
+  solErdaEnd?: number | null;
+  solErdaClampZero?: boolean;
 }
 
 export interface SessionListResponse {
@@ -309,8 +326,52 @@ export interface ResourceLedgerEntry {
   totalConsumed: number;
   bossTicketConsumed: number;
   forgeConsumed: number;
+  manualConsumed: number;
+  /** 分配卡使用换来的金币等兑换获取（已计入 totalAcquired）。 */
+  exchangeAcquired: number;
+  /** 开箱 / 使用物品后获得的奖励（已计入 totalAcquired）。 */
+  rewardAcquired: number;
   currentQuantity: number;
   currentRecorded: boolean;
+}
+
+export type InventoryConsumptionAction = 'use' | 'lost' | 'break';
+export type InventoryConsumptionNote =
+  | '手动使用'
+  | '手动丢失'
+  | '使用分配卡换取金币'
+  | '手动破碎';
+
+export interface InventoryExchangeDetail {
+  id: number;
+  time: string;
+  sourceResourceId: string;
+  sourceResourceName: string;
+  sourceQuantity: number;
+  targetResourceId: string;
+  targetResourceName: string;
+  targetQuantity: number;
+  note: string;
+}
+
+export interface InventoryConsumptionDetail {
+  id: number;
+  time: string;
+  resourceId: string;
+  resourceName: string;
+  variantId: string | null;
+  variantLabel: string | null;
+  quantity: number;
+  normalizedQuantity: number;
+  faceValue: number | null;
+  action: InventoryConsumptionAction;
+  note: InventoryConsumptionNote;
+  /** 分配卡使用时自动增加的金币数量（兑换获取）；其他操作为 null。 */
+  goldGained: number | null;
+  /** 特殊开箱奖励（混沌漆黑饰品箱自选物品 / 巨型奎纳水晶块的 Q币奖励）。 */
+  rewardResourceId: string | null;
+  rewardResourceName: string | null;
+  rewardQuantity: number | null;
 }
 
 export interface BossTicketConsumptionDetail {
@@ -346,6 +407,8 @@ export interface ResourceLedgerResponse {
   entries: ResourceLedgerEntry[];
   bossTicketConsumptions: BossTicketConsumptionDetail[];
   forgeConsumptions: ForgeConsumptionDetail[];
+  inventoryConsumptions: InventoryConsumptionDetail[];
+  inventoryExchanges: InventoryExchangeDetail[];
 }
 
 export interface ExpTableView {
@@ -367,6 +430,19 @@ export interface OcrExpResult {
   rawText: string;
   expValue: number | null;
   percentMillionths: number | null;
+  engine: string;
+}
+
+export interface BattleAnalysisOcrResult {
+  rawText: string;
+  /** Battle Duration，转成秒；未识别为 null。 */
+  battleDurationSeconds: number | null;
+  /** Enemies Defeated */
+  enemiesDefeated: number | null;
+  /** EXP Acquired */
+  expAcquired: number | null;
+  /** Mesos Acquired */
+  mesosAcquired: number | null;
   engine: string;
 }
 

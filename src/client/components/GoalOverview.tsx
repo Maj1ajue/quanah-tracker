@@ -6,7 +6,11 @@ import type {
   StatsResponse,
 } from '../../shared/types.ts';
 import { api, errorMessage } from '../api.ts';
-import type { BossStatsResponse } from '../../shared/boss.ts';
+import {
+  BOSSES,
+  BOSS_DIFFICULTY_LABELS,
+  type BossStatsResponse,
+} from '../../shared/boss.ts';
 import {
   BOSS_GOALS_STORAGE_KEY,
   BOSS_GOAL_STATUS_LABELS,
@@ -152,10 +156,6 @@ export function GoalOverview({ catalog }: { catalog: CatalogResponse }) {
   const ready = inventory !== null && stats !== null;
   const bossGoalProgresses = useMemo(() => {
     if (!inventory || !bossStats) return [];
-    const activeLoadout =
-      catalog.loadouts.find(
-        (loadout) => loadout.slot === catalog.settings.activeLoadoutSlot,
-      ) ?? null;
     return bossGoals
       .filter((goal) => resourceMap.has(goal.resourceId) && !hiddenIds.has(goal.resourceId))
       .map((goal) =>
@@ -163,10 +163,9 @@ export function GoalOverview({ catalog }: { catalog: CatalogResponse }) {
           resource: resourceMap.get(goal.resourceId) ?? null,
           inventory,
           bossStats,
-          loadoutDropRateBp: activeLoadout?.dropRateBp ?? null,
         }),
       );
-  }, [inventory, bossStats, bossGoals, catalog.loadouts, catalog.settings.activeLoadoutSlot, resourceMap, hiddenIds]);
+  }, [inventory, bossStats, bossGoals, resourceMap, hiddenIds]);
 
   const progresses = useMemo(() => {
     if (!inventory || !stats) return [];
@@ -385,31 +384,87 @@ export function GoalOverview({ catalog }: { catalog: CatalogResponse }) {
           </div>
         </>
       )}
-      {bossGoals.length > 0 && (
+      {bossGoalProgresses.length > 0 && (
         <div className="home-boss-goals-preview">
           <div className="home-boss-goals-head">
             <div>
               <span className="eyebrow">BOSS ITEM TARGETS</span>
-              <strong>BOSS 物品获取目标 {bossGoals.length} 项</strong>
+              <strong>BOSS 物品获取目标 {bossGoalProgresses.length} 项</strong>
             </div>
-            <span>
+            <span className="home-boss-goals-counts">
               已达成 {bossGoalProgresses.filter((item) => item.status === 'achieved').length} ·
               进行中 {bossGoalProgresses.filter((item) => item.status === 'in_progress').length} ·
-              待样本/掉率 {bossGoalProgresses.filter((item) => item.status === 'insufficient_samples' || item.status === 'rate_pending').length}
+              样本不足 {bossGoalProgresses.filter((item) => item.status === 'insufficient_samples').length}
             </span>
           </div>
-          {bossGoalProgresses.length > 0 && (
-            <ul>
-              {bossGoalProgresses.slice(0, 3).map((progress) => (
-                <li key={progress.goal.id}>
-                  {progress.resource && <ResourceIcon resource={progress.resource} size={23} />}
-                  <span>{progress.resource?.name ?? progress.goal.resourceId}</span>
-                  <small>{progress.current} / {progress.goal.targetQuantity}</small>
-                  <small>{BOSS_GOAL_STATUS_LABELS[progress.status]}</small>
-                </li>
-              ))}
-            </ul>
-          )}
+          <div className="home-boss-goals-grid">
+            {bossGoalProgresses.map((progress) => {
+              const { goal } = progress;
+              const bossName =
+                BOSSES.find((boss) => boss.id === goal.bossId)?.name ?? goal.bossId;
+              const progressRatio =
+                goal.targetQuantity > 0
+                  ? Math.min(100, Math.max(0, (progress.current / goal.targetQuantity) * 100))
+                  : 0;
+              const estimateText =
+                progress.status === 'achieved'
+                  ? '已达成'
+                  : progress.estimateSource === 'history' && progress.estimatedClears !== null
+                    ? `预计还需 ${progress.estimatedClears.toLocaleString('zh-CN', {
+                        maximumFractionDigits: 1,
+                      })} 次（历史单次平均 ${progress.avgDropPerClear?.toLocaleString('zh-CN', {
+                        maximumFractionDigits: 4,
+                      })} 件）`
+                    : '样本不足，暂无法估算';
+              return (
+                <article
+                  className={`home-boss-goal-card is-${progress.status}`}
+                  key={goal.id}
+                >
+                  <div className="home-boss-goal-top">
+                    {progress.resource && (
+                      <ResourceIcon resource={progress.resource} size={30} />
+                    )}
+                    <div className="home-boss-goal-title">
+                      <strong>{progress.resource?.name ?? goal.resourceId}</strong>
+                      <small>
+                        {bossName} · {BOSS_DIFFICULTY_LABELS[goal.difficulty]}
+                      </small>
+                    </div>
+                    <span className={`home-boss-goal-status is-${progress.status}`}>
+                      {BOSS_GOAL_STATUS_LABELS[progress.status]}
+                    </span>
+                  </div>
+                  <div className="home-boss-goal-progress">
+                    <span>
+                      <strong>{progress.current.toLocaleString('zh-CN')}</strong>
+                      {' / '}
+                      {goal.targetQuantity.toLocaleString('zh-CN')}
+                    </span>
+                    <small>剩余 {progress.remaining.toLocaleString('zh-CN')}</small>
+                  </div>
+                  <div
+                    className="home-boss-goal-bar"
+                    role="progressbar"
+                    aria-label={`${progress.resource?.name ?? goal.resourceId} 目标进度`}
+                    aria-valuemin={0}
+                    aria-valuemax={goal.targetQuantity}
+                    aria-valuenow={Math.min(progress.current, goal.targetQuantity)}
+                  >
+                    <i style={{ width: `${progressRatio}%` }} />
+                  </div>
+                  <div className="home-boss-goal-stats">
+                    <span>
+                      {progress.actualClears === 0
+                        ? '通过 0 次 · 消耗 0 银票/金票'
+                        : `通过 ${progress.actualClears} 次 · 消耗 ${progress.actualSilverTickets} 银票 / ${progress.actualGoldTickets} 金票`}
+                    </span>
+                  </div>
+                  <small className="home-boss-goal-estimate">{estimateText}</small>
+                </article>
+              );
+            })}
+          </div>
           <a className="text-link" href="#/goals">
             查看 / 管理 BOSS 获取目标 <Icon name="chevronRight" size={14} />
           </a>

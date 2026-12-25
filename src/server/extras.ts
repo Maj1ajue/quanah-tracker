@@ -2,22 +2,29 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   BOSSES,
+  BOSS_CHAOTIC_BOX_CHOICE_IDS,
+  BOSS_CHAOTIC_BOX_RESOURCE_ID,
+  BOSS_DIFFICULTY_IDS,
   BOSS_DROP_RESOURCE_IDS,
-  actualPresetRateBp,
+  BOSS_GIANT_MASS_QCOIN_VALUE,
+  BOSS_GIANT_MASS_RESOURCE_ID,
+  BOSS_LEGACY_DROP_RESOURCE_IDS,
+  BOSS_QCOIN_VARIANT_ID,
+  bossDefaultDrops,
   findBoss,
   findBossDifficulty,
-  presetDropRateBp,
+  type BossChaoticBoxChoice,
   type BossDifficulty,
   type BossDropLineInput,
   type BossDropLineView,
   type BossDropStat,
-  type BossRateMode,
   type BossRecordInput,
   type BossRecordView,
   type BossStatsBucket,
   type BossStatsFilters,
   type BossStatsResponse,
 } from '../shared/boss.ts';
+import { MAX_QUANTITY } from '../shared/domain.ts';
 import {
   DEFAULT_GENERIC_EQUIPMENT_IDS,
   FORGE_TYPES,
@@ -26,6 +33,10 @@ import {
   type ForgeEquipmentInput,
   type ForgeEquipmentSummary,
   type ForgeEquipmentView,
+  type ForgeInstanceInput,
+  type ForgeInstanceStatus,
+  type ForgeInstanceUpdateInput,
+  type ForgeInstanceView,
   type ForgeNodeInput,
   type ForgeNodeView,
   type ForgeRecordInput,
@@ -39,9 +50,18 @@ import { AppError } from './service.ts';
 import type {
   BossTicketConsumptionDetail,
   ForgeConsumptionDetail,
+  InventoryConsumptionAction,
+  InventoryConsumptionDetail,
+  InventoryExchangeDetail,
   ResourceLedgerEntry,
   ResourceLedgerResponse,
 } from '../shared/types.ts';
+import {
+  ALLOTMENT_CARD_GOLD_PER_CARD,
+  consumptionNote,
+  isAllotmentCard,
+  manualConsumptionAction,
+} from '../shared/consumption.ts';
 
 interface BossRow {
   id: string;
@@ -70,6 +90,9 @@ interface BossRow {
   finalized_at: string | null;
   void_reason: string | null;
   voided_at: string | null;
+  dismantle_total_single_qcoin: number | null;
+  drop_pool_json: string;
+  chaotic_choices_json: string;
 }
 
 interface BossLootRow {
@@ -92,7 +115,9 @@ interface ForgeEquipmentRow {
   cost_resource_id: 'qcoin' | 'mapae-fragment';
   is_hologram: number;
   is_custom: number;
+  is_consumable: number;
   image: string | null;
+  archived_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -100,6 +125,7 @@ interface ForgeEquipmentRow {
 interface ForgeRecordRow {
   id: string;
   equipment_id: string;
+  instance_id: string | null;
   equipment_name: string;
   equipment_image: string | null;
   is_hologram: number;
@@ -108,6 +134,20 @@ interface ForgeRecordRow {
   note: string;
   initial_quantity: number;
   total_consumed: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ForgeInstanceRow {
+  id: string;
+  type_id: string;
+  label: string;
+  seq: number;
+  status: ForgeInstanceStatus;
+  current_star: number;
+  potential_tier: string;
+  note: string;
+  archived: number;
   created_at: string;
   updated_at: string;
 }
@@ -124,10 +164,6 @@ interface ForgeNodeRow {
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? '' : String(value);
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-}
-
-function percentText(rate: number | null): string {
-  return rate === null ? '' : (rate * 100).toFixed(4).replace(/\.?0+$/, '');
 }
 
 const BOSS_DROP_INDEX = new Map<string, number>(
@@ -198,12 +234,7 @@ export class Extras {
   }
 
   private viewBossLoot(row: BossRow, line: BossLootRow): BossDropLineView {
-    const preset = presetDropRateBp(row.boss_id, row.difficulty, line.resource_id);
-    const manual = line.manual_base_rate_bp;
-    const baseRateBp = manual !== null ? manual : preset;
-    const fallback = line.drop_clears === null;
-    const resolvedDropClears =
-      line.drop_clears ?? Math.min(line.normalized_quantity, row.clears);
+    void row;
     return {
       resourceId: line.resource_id,
       variantId: line.variant_id,
@@ -212,23 +243,25 @@ export class Extras {
       quantity: line.quantity,
       normalizedQuantity: line.normalized_quantity,
       faceValue: line.face_value_snapshot,
-      dropClears: line.drop_clears,
-      resolvedDropClears,
-      dropClearsFallback: fallback,
-      manualBaseRateBp: manual,
-      baseRateBp,
-      baseRateSource: manual !== null ? 'manual' : preset !== null ? 'preset' : 'unknown',
     };
   }
 
   private viewBossRecord(row: BossRow): BossRecordView {
+    const dropPool = this.bossPoolIds(row);
+    const poolOrder = new Map(dropPool.map((resourceId, index) => [resourceId, index]));
     const loot = this.bossLootRows(row.id)
       .map((line) => this.viewBossLoot(row, line))
       .sort(
         (a, b) =>
-          (BOSS_DROP_INDEX.get(a.resourceId) ?? 999) -
-          (BOSS_DROP_INDEX.get(b.resourceId) ?? 999),
+          (poolOrder.get(a.resourceId) ?? BOSS_DROP_INDEX.get(a.resourceId) ?? 999) -
+          (poolOrder.get(b.resourceId) ?? BOSS_DROP_INDEX.get(b.resourceId) ?? 999),
       );
+    const directSingleQcoin = loot
+      .filter(
+        (line) =>
+          line.resourceId === 'qcoin' && line.variantId === 'qcoin-1',
+      )
+      .reduce((sum, line) => sum + line.quantity, 0);
     return {
       id: row.id,
       bossId: row.boss_id,
@@ -261,8 +294,63 @@ export class Extras {
       finalizedAt: row.finalized_at,
       voidReason: row.void_reason,
       voidedAt: row.voided_at,
+      dismantleTotalSingleQcoin: row.dismantle_total_single_qcoin,
+      dismantledQcoin:
+        row.dismantle_total_single_qcoin === null
+          ? null
+          : row.dismantle_total_single_qcoin - directSingleQcoin,
       loot,
+      dropPool,
+      chaoticBoxChoices: this.bossChoices(row),
     };
+  }
+
+  private parseStringList(value: string | null | undefined): string[] {
+    try {
+      const parsed = JSON.parse(value || '[]') as unknown;
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private bossPoolIds(row: BossRow): string[] {
+    const stored = this.parseStringList(row.drop_pool_json);
+    const ids =
+      stored.length > 0
+        ? stored
+        : bossDefaultDrops(row.boss_id, row.difficulty).map((drop) => drop.resourceId);
+    for (const line of this.bossLootRows(row.id)) {
+      if (!ids.includes(line.resource_id)) ids.push(line.resource_id);
+    }
+    return ids;
+  }
+
+  private bossChoices(row: BossRow): BossChaoticBoxChoice[] {
+    try {
+      const parsed = JSON.parse(row.chaotic_choices_json || '[]') as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const value = item as Partial<BossChaoticBoxChoice>;
+          if (
+            typeof value.resourceId !== 'string' ||
+            !(BOSS_CHAOTIC_BOX_CHOICE_IDS as readonly string[]).includes(value.resourceId) ||
+            typeof value.quantity !== 'number' ||
+            !Number.isSafeInteger(value.quantity) ||
+            value.quantity <= 0
+          ) {
+            return null;
+          }
+          return { resourceId: value.resourceId, quantity: value.quantity };
+        })
+        .filter((item): item is BossChaoticBoxChoice => item !== null);
+    } catch {
+      return [];
+    }
   }
 
   listBossRecords(): BossRecordView[] {
@@ -310,8 +398,8 @@ export class Extras {
   }
 
   private normalizeBossEntries(
-    clears: number,
     entriesValue: unknown,
+    legacyAllowed: ReadonlySet<string> = new Set(),
   ): {
     resourceId: string;
     variantId: string | null;
@@ -320,8 +408,6 @@ export class Extras {
     quantity: number;
     normalizedQuantity: number;
     faceValue: number | null;
-    dropClears: number | null;
-    manualBaseRateBp: number | null;
   }[] {
     if (!Array.isArray(entriesValue)) {
       this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落记录必须是列表。');
@@ -329,14 +415,19 @@ export class Extras {
     if (entriesValue.length > 200) {
       this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落记录行数过多。');
     }
-    const allowed = new Set<string>(BOSS_DROP_RESOURCE_IDS);
     const seen = new Set<string>();
     return entriesValue.map((raw) => {
       if (!raw || typeof raw !== 'object') {
         this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落行格式无效。');
       }
       const entry = raw as BossDropLineInput;
-      if (typeof entry.resourceId !== 'string' || !allowed.has(entry.resourceId)) {
+      const isQcoin = entry.resourceId === 'qcoin';
+      if (
+        typeof entry.resourceId !== 'string' ||
+        (!(BOSS_DROP_RESOURCE_IDS as readonly string[]).includes(entry.resourceId) &&
+          !isQcoin &&
+          !legacyAllowed.has(entry.resourceId))
+      ) {
         this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落只能记录 BOSS 掉落物品。');
       }
       const resource = this.db
@@ -346,6 +437,16 @@ export class Extras {
         | undefined;
       if (!resource) this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落物品不存在。');
       const variantId = entry.variantId ?? null;
+      if (
+        resource.kind === 'qcoin' &&
+        variantId !== BOSS_QCOIN_VARIANT_ID
+      ) {
+        this.fail(
+          400,
+          'INVALID_VARIANT',
+          'BOSS 的 Q币获取只能按 Q币 ×10 规格录入。',
+        );
+      }
       let name = resource.name;
       let faceValue: number | null = null;
       let variantLabel: string | null = null;
@@ -366,7 +467,8 @@ export class Extras {
       if (
         typeof entry.quantity !== 'number' ||
         !Number.isSafeInteger(entry.quantity) ||
-        entry.quantity < 0
+        entry.quantity < 0 ||
+        entry.quantity > MAX_QUANTITY
       ) {
         this.fail(400, 'INVALID_BOSS_LOOT', 'BOSS 掉落数量必须是非负整数。');
       }
@@ -376,27 +478,15 @@ export class Extras {
       }
       seen.add(key);
       const normalizedQuantity = entry.quantity * (faceValue ?? 1);
-      let dropClears = this.optionalInt(
-        entry.dropClears,
-        '有掉落通关次数',
-        0,
-        clears,
-      );
-      if (clears === 1) {
-        dropClears = normalizedQuantity > 0 ? 1 : 0;
-      } else if (dropClears !== null && dropClears > normalizedQuantity) {
-        this.fail(
-          400,
-          'INVALID_DROP_CLEARS',
-          '有掉落通关次数不能大于该物品的总件数。',
-        );
+      if (!Number.isSafeInteger(normalizedQuantity)) {
+        this.fail(400, 'QUANTITY_OVERFLOW', 'BOSS 掉落折算数量超出可安全记录的范围。');
       }
-      const manualBaseRateBp = this.optionalInt(
-        entry.manualBaseRateBp,
-        '手动基础掉率',
-        0,
-        10_000,
-      );
+      if (
+        resource.id === BOSS_GIANT_MASS_RESOURCE_ID &&
+        !Number.isSafeInteger(entry.quantity * 100)
+      ) {
+        this.fail(400, 'QUANTITY_OVERFLOW', '巨型奎纳水晶块折算为 Q币后超出可记录范围。');
+      }
       return {
         resourceId: resource.id,
         variantId,
@@ -405,10 +495,227 @@ export class Extras {
         quantity: entry.quantity,
         normalizedQuantity,
         faceValue,
-        dropClears,
-        manualBaseRateBp,
       };
     });
+  }
+
+  /**
+   * 掉落池是每条记录自己的可编辑快照：默认池 + 手动增加的条目。
+   * 已录入的掉落物始终并入池，避免出现有数量但不在展示池内的数据。
+   */
+  private normalizeBossPool(
+    value: unknown,
+    fallback: string[],
+    entries: { resourceId: string }[],
+    legacyAllowed: ReadonlySet<string>,
+    oldPool: readonly string[] = [],
+  ): string[] {
+    const allowed = new Set<string>([
+      ...BOSS_DROP_RESOURCE_IDS,
+      ...legacyAllowed,
+      ...oldPool,
+    ]);
+    let ids: string[];
+    if (value === undefined) {
+      ids = [...fallback];
+    } else {
+      if (!Array.isArray(value) || value.length > 200) {
+        this.fail(400, 'INVALID_BOSS_DROP_POOL', 'BOSS 掉落池必须是物品列表。');
+      }
+      ids = [];
+      for (const raw of value) {
+        if (typeof raw !== 'string' || !allowed.has(raw)) {
+          this.fail(400, 'INVALID_BOSS_DROP_POOL', 'BOSS 掉落池包含不可用的掉落物。');
+        }
+        if (!ids.includes(raw)) ids.push(raw);
+      }
+    }
+    for (const entry of entries) {
+      if (!ids.includes(entry.resourceId)) ids.push(entry.resourceId);
+    }
+    for (const id of ids) {
+      const exists = this.db
+        .prepare('SELECT 1 FROM resources WHERE id = ?')
+        .get(id);
+      if (!exists) {
+        this.fail(400, 'INVALID_BOSS_DROP_POOL', 'BOSS 掉落池包含不存在的掉落物。');
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * 混沌漆黑饰品箱不是随机分配：记录几个箱子，就必须手动指定同样数量的
+   * 7 项自选结果。旧记录修正未提交 choice 时沿用原本已保存的选择。
+   */
+  private normalizeChaoticBoxChoices(
+    value: unknown,
+    entries: { resourceId: string; quantity: number }[],
+    fallback: readonly BossChaoticBoxChoice[] = [],
+  ): BossChaoticBoxChoice[] {
+    const boxQuantity =
+      entries.find((entry) => entry.resourceId === BOSS_CHAOTIC_BOX_RESOURCE_ID)
+        ?.quantity ?? 0;
+    const choiceIds = BOSS_CHAOTIC_BOX_CHOICE_IDS as readonly string[];
+    if (value === undefined) {
+      const fallbackTotal = fallback.reduce((sum, item) => sum + item.quantity, 0);
+      if (boxQuantity === 0 && fallbackTotal === 0) return [];
+      if (fallbackTotal === boxQuantity) {
+        return fallback.map((item) => ({ ...item }));
+      }
+      this.fail(
+        400,
+        'CHAOTIC_CHOICES_REQUIRED',
+        `已记录 ${boxQuantity} 个混沌漆黑饰品箱，请为每次开箱手动选择 1 件（共 ${boxQuantity} 次）。`,
+      );
+    }
+    if (!Array.isArray(value) || value.length > choiceIds.length * 2) {
+      this.fail(400, 'INVALID_CHAOTIC_CHOICES', '混沌漆黑饰品箱自选结果格式无效。');
+    }
+    const seen = new Set<string>();
+    const choices: BossChaoticBoxChoice[] = [];
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object') {
+        this.fail(400, 'INVALID_CHAOTIC_CHOICES', '混沌漆黑饰品箱自选结果格式无效。');
+      }
+      const choice = raw as Partial<BossChaoticBoxChoice>;
+      if (typeof choice.resourceId !== 'string' || !choiceIds.includes(choice.resourceId)) {
+        this.fail(400, 'INVALID_CHAOTIC_CHOICES', '自选结果只能来自混沌漆黑饰品箱的 7 项。');
+      }
+      if (seen.has(choice.resourceId)) {
+        this.fail(400, 'DUPLICATE_CHAOTIC_CHOICE', '混沌漆黑饰品箱自选结果含重复项。');
+      }
+      seen.add(choice.resourceId);
+      if (
+        typeof choice.quantity !== 'number' ||
+        !Number.isSafeInteger(choice.quantity) ||
+        choice.quantity < 0
+      ) {
+        this.fail(400, 'INVALID_CHAOTIC_CHOICES', '自选数量必须是非负整数。');
+      }
+      if (choice.quantity > 0) {
+        choices.push({ resourceId: choice.resourceId, quantity: choice.quantity });
+      }
+    }
+    const total = choices.reduce((sum, item) => sum + item.quantity, 0);
+    if (total !== boxQuantity) {
+      this.fail(
+        400,
+        'CHAOTIC_CHOICE_TOTAL_MISMATCH',
+        `混沌漆黑饰品箱自选合计必须等于箱数 ${boxQuantity}，当前为 ${total}。`,
+      );
+    }
+    return choices;
+  }
+
+  private bossInventoryMoves(
+    rows: {
+      resourceId: string;
+      variantId: string | null;
+      quantity: number;
+      normalizedQuantity: number;
+    }[],
+    choices: readonly BossChaoticBoxChoice[],
+  ): { resourceId: string; variantId: string | null; quantity: number }[] {
+    const moves = new Map<
+      string,
+      { resourceId: string; variantId: string | null; quantity: number }
+    >();
+    const add = (resourceId: string, variantId: string | null, quantity: number) => {
+      if (quantity <= 0) return;
+      const key = `${resourceId}|${variantId ?? ''}`;
+      const current = moves.get(key);
+      if (current) current.quantity += quantity;
+      else moves.set(key, { resourceId, variantId, quantity });
+    };
+    for (const row of rows) {
+      if (row.resourceId === BOSS_CHAOTIC_BOX_RESOURCE_ID) {
+        // 箱子本身不留在库存里，改为写入玩家手动选择的 7 项奖励。
+        continue;
+      }
+      if (row.resourceId === BOSS_GIANT_MASS_RESOURCE_ID) {
+        // 使用巨型奎纳水晶块：每个获得 Quanah Crystal ×100（Q币 ×100 规格）。
+        add('qcoin', 'qcoin-100', row.quantity);
+        continue;
+      }
+      add(
+        row.resourceId,
+        row.variantId,
+        row.resourceId === 'qcoin' ? row.quantity : row.normalizedQuantity,
+      );
+    }
+    for (const choice of choices) {
+      add(choice.resourceId, null, choice.quantity);
+    }
+    return [...moves.values()];
+  }
+
+  private bossInventoryMovesFromRows(
+    rows: BossLootRow[],
+    choices: readonly BossChaoticBoxChoice[],
+  ): { resourceId: string; variantId: string | null; quantity: number }[] {
+    return this.bossInventoryMoves(
+      rows.map((row) => ({
+        resourceId: row.resource_id,
+        variantId: row.variant_id,
+        quantity: row.quantity,
+        normalizedQuantity: row.normalized_quantity,
+      })),
+      choices,
+    );
+  }
+
+  private bossInventoryMovesFromEntries(
+    entries: {
+      resourceId: string;
+      variantId: string | null;
+      quantity: number;
+      normalizedQuantity: number;
+    }[],
+    choices: readonly BossChaoticBoxChoice[],
+  ) {
+    return this.bossInventoryMoves(entries, choices);
+  }
+
+  private bossDirectSingleQcoin(
+    entries: { resourceId: string; variantId: string | null; quantity: number }[],
+  ): number {
+    return entries
+      .filter(
+        (line) =>
+          line.resourceId === 'qcoin' && line.variantId === 'qcoin-1',
+      )
+      .reduce((sum, line) => sum + line.quantity, 0);
+  }
+
+  private bossDirectSingleQcoinRows(rows: BossLootRow[]): number {
+    return rows
+      .filter(
+        (line) =>
+          line.resource_id === 'qcoin' && line.variant_id === 'qcoin-1',
+      )
+      .reduce((sum, line) => sum + line.quantity, 0);
+  }
+
+  private normalizeBossDismantleTotal(
+    value: unknown,
+    entries: { resourceId: string; variantId: string | null; quantity: number }[],
+  ): number | null {
+    const total = this.optionalInt(
+      value,
+      '分解后单颗 Q币总数',
+      0,
+      MAX_QUANTITY,
+    );
+    const directSingle = this.bossDirectSingleQcoin(entries);
+    if (total !== null && total < directSingle) {
+      this.fail(
+        400,
+        'DISMANTLE_BELOW_DROP',
+        '分解后单颗 Q币总数不能小于本局掉落的单颗 Q币数量。分解所得 = 分解后总数 − 本局单颗掉落。',
+      );
+    }
+    return total;
   }
 
   createBossRecord(input: BossRecordInput): BossRecordView {
@@ -452,7 +759,21 @@ export class Extras {
     }
     const loadout = this.loadoutSnapshot(input.loadoutSlot);
     const note = typeof input.note === 'string' ? input.note.trim().slice(0, 1000) : '';
-    const entries = this.normalizeBossEntries(clears, input.entries ?? []);
+    const entries = this.normalizeBossEntries(input.entries ?? []);
+    const dropPool = this.normalizeBossPool(
+      input.dropPool,
+      found.difficulty.drops.map((drop) => drop.resourceId),
+      entries,
+      new Set(),
+    );
+    const chaoticBoxChoices = this.normalizeChaoticBoxChoices(
+      input.chaoticBoxChoices,
+      entries,
+    );
+    const dismantleTotal = this.normalizeBossDismantleTotal(
+      input.dismantleTotalSingleQcoin,
+      entries,
+    );
     const nowIso = this.nowIso();
     const id = randomUUID();
     this.transaction(() => {
@@ -460,10 +781,12 @@ export class Extras {
         .prepare(
           `INSERT INTO boss_records
             (id, boss_id, boss_name, boss_english_name, difficulty, difficulty_name,
-             clears, ticket_resource_id, ticket_per_clear, tickets_default, tickets_used,
-             tickets_manual, actual_ms, loadout_slot, loadout_name, loadout_note,
-             loadout_panel_value, loadout_drop_rate_bp, note, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+                  clears, ticket_resource_id, ticket_per_clear, tickets_default, tickets_used,
+                  tickets_manual, actual_ms, loadout_slot, loadout_name, loadout_note,
+                  loadout_panel_value, loadout_drop_rate_bp, note,
+                  dismantle_total_single_qcoin, drop_pool_json, chaotic_choices_json,
+                  status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
         )
         .run(
           id,
@@ -482,18 +805,20 @@ export class Extras {
           loadout.slot,
           loadout.name,
           loadout.note,
-          loadout.panelValue,
-          loadout.dropRateBp,
-          note,
-          nowIso,
-          nowIso,
+           loadout.panelValue,
+           loadout.dropRateBp,
+           note,
+           dismantleTotal,
+           JSON.stringify(dropPool),
+           JSON.stringify(chaoticBoxChoices),
+           nowIso,
+           nowIso,
         );
       const insert = this.db.prepare(
         `INSERT INTO boss_loot_entries
           (boss_record_id, resource_id, variant_id, quantity, normalized_quantity,
-           face_value_snapshot, resource_name_snapshot, variant_label_snapshot,
-           drop_clears, manual_base_rate_bp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           face_value_snapshot, resource_name_snapshot, variant_label_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const entry of entries) {
         insert.run(
@@ -505,8 +830,6 @@ export class Extras {
           entry.faceValue,
           entry.name,
           entry.variantLabel,
-          entry.dropClears,
-          entry.manualBaseRateBp,
         );
       }
     });
@@ -514,14 +837,15 @@ export class Extras {
   }
 
   /**
-   * 修正已确认的 BOSS 记录：先回滚旧掉落/门票，再按新值写入并校验库存。
-   * 任一库存校验失败会在事务内整体回滚，记录和库存保持原样。
+   * 修正 BOSS 记录。已确认记录先回滚旧掉落/门票，再按新值写入并校验库存；
+   * 任一库存校验失败会在事务内整体回滚。待确认记录可直接修正，不动库存。
    */
   correctBossRecord(id: string, input: BossRecordInput): BossRecordView {
     const row = this.bossRow(id);
     if (!row) this.fail(404, 'BOSS_RECORD_NOT_FOUND', '找不到这条 BOSS 记录。');
-    if (row.status !== 'completed' || row.inventory_applied !== 1) {
-      this.fail(409, 'BOSS_RECORD_NOT_COMPLETED', '只有已确认结算的 BOSS 记录可以修正。');
+    const inventoryApplied = row.status === 'completed' && row.inventory_applied === 1;
+    if (!inventoryApplied && row.status !== 'pending') {
+      this.fail(409, 'BOSS_RECORD_NOT_EDITABLE', '这条 BOSS 记录已作废，不能修正。');
     }
     if (!input || typeof input !== 'object') {
       this.fail(400, 'INVALID_BOSS_RECORD', 'BOSS 记录格式无效。');
@@ -543,17 +867,76 @@ export class Extras {
     }
     const loadout = this.loadoutSnapshot(input.loadoutSlot);
     const note = typeof input.note === 'string' ? input.note.trim().slice(0, 1000) : '';
-    const entries = this.normalizeBossEntries(clears, input.entries ?? []);
+    const oldLoot = this.bossLootRows(id);
+    const oldPool = this.bossPoolIds(row);
+    const oldChoices = this.bossChoices(row);
+    const legacyAllowed = new Set(
+      oldLoot
+        .map((line) => line.resource_id)
+        .filter((resourceId) =>
+          (BOSS_LEGACY_DROP_RESOURCE_IDS as readonly string[]).includes(resourceId),
+        ),
+    );
+    const entries = this.normalizeBossEntries(
+      input.entries ?? [],
+      legacyAllowed,
+    );
+    const difficultyChanged =
+      found.boss.id !== row.boss_id || found.difficulty.id !== row.difficulty;
+    const fallbackPool = difficultyChanged
+      ? found.difficulty.drops.map((drop) => drop.resourceId)
+      : oldPool.length > 0
+        ? oldPool
+        : found.difficulty.drops.map((drop) => drop.resourceId);
+    const dropPool = this.normalizeBossPool(
+      input.dropPool,
+      fallbackPool,
+      entries,
+      legacyAllowed,
+      oldPool,
+    );
+    const chaoticBoxChoices = this.normalizeChaoticBoxChoices(
+      input.chaoticBoxChoices,
+      entries,
+      oldChoices,
+    );
+    const dismantleTotal = this.normalizeBossDismantleTotal(
+      input.dismantleTotalSingleQcoin,
+      entries,
+    );
+    const oldDismantled =
+      row.dismantle_total_single_qcoin === null
+        ? null
+        : row.dismantle_total_single_qcoin -
+          this.bossDirectSingleQcoinRows(oldLoot);
+    const newDismantled =
+      dismantleTotal === null
+        ? null
+        : dismantleTotal -
+          this.bossDirectSingleQcoin(entries);
+    const oldMoves = this.bossInventoryMovesFromRows(oldLoot, oldChoices);
+    const newMoves = this.bossInventoryMovesFromEntries(
+      entries,
+      chaoticBoxChoices,
+    );
     const nowIso = this.nowIso();
     this.transaction(() => {
-      for (const line of this.bossLootRows(id)) {
-        this.addInventory(line.resource_id, line.variant_id, -line.normalized_quantity);
+      if (inventoryApplied) {
+        for (const move of oldMoves) {
+          this.addInventory(move.resourceId, move.variantId, -move.quantity);
+        }
+        if (oldDismantled !== null && oldDismantled > 0) {
+          this.addInventory('qcoin', 'qcoin-1', -oldDismantled);
+        }
+        this.addInventory(row.ticket_resource_id, null, row.tickets_used);
+        for (const move of newMoves) {
+          this.addInventory(move.resourceId, move.variantId, move.quantity);
+        }
+        if (newDismantled !== null && newDismantled > 0) {
+          this.addInventory('qcoin', 'qcoin-1', newDismantled);
+        }
+        this.addInventory(found.difficulty.ticketResourceId, null, -ticketsUsed);
       }
-      this.addInventory(row.ticket_resource_id, null, row.tickets_used);
-      for (const entry of entries) {
-        this.addInventory(entry.resourceId, entry.variantId, entry.normalizedQuantity);
-      }
-      this.addInventory(found.difficulty.ticketResourceId, null, -ticketsUsed);
       this.db
         .prepare(
           `UPDATE boss_records
@@ -561,7 +944,9 @@ export class Extras {
                difficulty_name = ?, clears = ?, ticket_resource_id = ?, ticket_per_clear = ?,
                tickets_default = ?, tickets_used = ?, tickets_manual = ?, actual_ms = ?,
                loadout_slot = ?, loadout_name = ?, loadout_note = ?, loadout_panel_value = ?,
-               loadout_drop_rate_bp = ?, note = ?, updated_at = ?
+               loadout_drop_rate_bp = ?, note = ?,
+               dismantle_total_single_qcoin = ?, drop_pool_json = ?,
+               chaotic_choices_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -580,19 +965,21 @@ export class Extras {
           loadout.slot,
           loadout.name,
           loadout.note,
-          loadout.panelValue,
-          loadout.dropRateBp,
-          note,
-          nowIso,
+           loadout.panelValue,
+           loadout.dropRateBp,
+           note,
+           dismantleTotal,
+           JSON.stringify(dropPool),
+           JSON.stringify(chaoticBoxChoices),
+           nowIso,
           id,
         );
       this.db.prepare('DELETE FROM boss_loot_entries WHERE boss_record_id = ?').run(id);
       const insert = this.db.prepare(
         `INSERT INTO boss_loot_entries
           (boss_record_id, resource_id, variant_id, quantity, normalized_quantity,
-           face_value_snapshot, resource_name_snapshot, variant_label_snapshot,
-           drop_clears, manual_base_rate_bp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           face_value_snapshot, resource_name_snapshot, variant_label_snapshot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       for (const entry of entries) {
         insert.run(
@@ -604,8 +991,6 @@ export class Extras {
           entry.faceValue,
           entry.name,
           entry.variantLabel,
-          entry.dropClears,
-          entry.manualBaseRateBp,
         );
       }
     });
@@ -618,8 +1003,21 @@ export class Extras {
     if (!row) this.fail(404, 'BOSS_RECORD_NOT_FOUND', '找不到这条 BOSS 记录。');
     this.transaction(() => {
       if (row.status === 'completed' && row.inventory_applied === 1) {
-        for (const line of this.bossLootRows(id)) {
-          this.addInventory(line.resource_id, line.variant_id, -line.normalized_quantity);
+        const loot = this.bossLootRows(id);
+        const moves = this.bossInventoryMovesFromRows(
+          loot,
+          this.bossChoices(row),
+        );
+        for (const move of moves) {
+          this.addInventory(move.resourceId, move.variantId, -move.quantity);
+        }
+        if (row.dismantle_total_single_qcoin !== null) {
+          const dismantled =
+            row.dismantle_total_single_qcoin -
+            this.bossDirectSingleQcoinRows(loot);
+          if (dismantled > 0) {
+            this.addInventory('qcoin', 'qcoin-1', -dismantled);
+          }
         }
         this.addInventory(row.ticket_resource_id, null, row.tickets_used);
       }
@@ -672,9 +1070,18 @@ export class Extras {
       this.fail(409, 'BOSS_RECORD_VOID', '这条 BOSS 记录已作废，不能确认结算。');
     }
     const loot = this.bossLootRows(id);
+    const moves = this.bossInventoryMovesFromRows(loot, this.bossChoices(row));
     this.transaction(() => {
-      for (const line of loot) {
-        this.addInventory(line.resource_id, line.variant_id, line.normalized_quantity);
+      for (const move of moves) {
+        this.addInventory(move.resourceId, move.variantId, move.quantity);
+      }
+      if (row.dismantle_total_single_qcoin !== null) {
+        const dismantled =
+          row.dismantle_total_single_qcoin -
+          this.bossDirectSingleQcoinRows(loot);
+        if (dismantled > 0) {
+          this.addInventory('qcoin', 'qcoin-1', dismantled);
+        }
       }
       this.addInventory(row.ticket_resource_id, null, -row.tickets_used);
       this.db
@@ -736,15 +1143,21 @@ export class Extras {
     const goldTickets = records
       .filter((item) => item.row.ticket_resource_id === 'gold-ticket')
       .reduce((sum, item) => sum + item.row.tickets_used, 0);
-    const resourceIds = new Set<string>(BOSS_DROP_RESOURCE_IDS);
+    // 只展示这些记录实际配置的掉落池；池内零掉落项仍保留在结果中。
+    const resourceIds = new Set<string>();
     for (const item of records) {
+      for (const resourceId of item.view.dropPool) {
+        if (!hidden.has(resourceId)) resourceIds.add(resourceId);
+      }
       for (const line of item.view.loot) {
         if (!hidden.has(line.resourceId)) resourceIds.add(line.resourceId);
       }
-    }
-    if (difficulty !== null) {
-      const config = findBossDifficulty(bossId, difficulty)?.difficulty;
-      for (const drop of config?.drops ?? []) resourceIds.add(drop.resourceId);
+      if (
+        !hidden.has('qcoin') &&
+        resourceIds.has('qcoin')
+      ) {
+        resourceIds.add('qcoin');
+      }
     }
     const linesByResource = new Map<
       string,
@@ -762,37 +1175,15 @@ export class Extras {
       .filter((resourceId) => !hidden.has(resourceId) || linesByResource.has(resourceId))
       .map((resourceId) => {
         const observed = linesByResource.get(resourceId) ?? [];
-        const quantity = observed.reduce(
+        let quantity = observed.reduce(
           (sum, item) => sum + item.line.normalizedQuantity,
           0,
         );
-        const recordedClears = observed.reduce(
-          (sum, item) => sum + item.record.row.clears,
-          0,
-        );
-        const dropClears = observed.reduce(
-          (sum, item) => sum + item.line.resolvedDropClears,
-          0,
-        );
-        let presetExpected = 0;
-        let presetSurvival = 1;
-        let presetRateNumerator = 0;
-        let presetRateClears = 0;
-        let hasPreset = false;
-        for (const item of records) {
-          const line = item.view.loot.find((entry) => entry.resourceId === resourceId);
-          const base = line?.baseRateBp ?? presetDropRateBp(item.row.boss_id, item.row.difficulty, resourceId);
-          if (base === null) continue;
-          const effectiveBp = actualPresetRateBp(
-            base,
-            item.row.loadout_drop_rate_bp,
+        if (resourceId === 'qcoin' && !hidden.has('qcoin')) {
+          quantity += records.reduce(
+            (sum, item) => sum + (item.view.dismantledQcoin ?? 0),
+            0,
           );
-          const rate = effectiveBp / 10_000;
-          hasPreset = true;
-          presetExpected += item.row.clears * rate;
-          presetSurvival *= Math.pow(1 - rate, item.row.clears);
-          presetRateNumerator += effectiveBp * item.row.clears;
-          presetRateClears += item.row.clears;
         }
         const name =
           observed[0]?.line.resourceName ??
@@ -807,31 +1198,11 @@ export class Extras {
           resourceId,
           resourceName,
           quantity,
-          recordedClears,
-          totalClears: clears,
-          actualAtLeastOneRate:
-            recordedClears > 0 ? dropClears / recordedClears : null,
-          actualExpectedQuantity:
-            recordedClears > 0 ? quantity / recordedClears : null,
-          actualAtLeastOneFallback: observed.some(
-            (item) => item.line.dropClearsFallback,
-          ),
-          presetAtLeastOneRate:
-            hasPreset && clears > 0 ? 1 - presetSurvival : null,
-          presetExpectedQuantity:
-            hasPreset && clears > 0 ? presetExpected / clears : null,
-          presetQuotedRateBp:
-            hasPreset && presetRateClears > 0
-              ? presetRateNumerator / presetRateClears
-              : null,
+          clears,
+          avgPerClear: clears > 0 ? quantity / clears : null,
         };
-      })
-      .sort(
-        (a, b) =>
-          (BOSS_DROP_INDEX.get(a.resourceId) ?? 999) -
-          (BOSS_DROP_INDEX.get(b.resourceId) ?? 999),
-      );
-    const totalQuantity = records.reduce(
+      });
+    let totalQuantity = records.reduce(
       (sum, item) =>
         sum +
         item.view.loot
@@ -839,6 +1210,12 @@ export class Extras {
           .reduce((part, line) => part + line.normalizedQuantity, 0),
       0,
     );
+    if (!hidden.has('qcoin')) {
+      totalQuantity += records.reduce(
+        (sum, item) => sum + (item.view.dismantledQcoin ?? 0),
+        0,
+      );
+    }
     return {
       key,
       bossId,
@@ -858,14 +1235,12 @@ export class Extras {
   }
 
   getBossStats(filters: BossStatsFilters = {}): BossStatsResponse {
-    const rateMode: BossRateMode =
-      filters.rateMode === 'expected_quantity' ? 'expected_quantity' : 'at_least_one';
     if (filters.bossId && !findBoss(filters.bossId)) {
       this.fail(400, 'INVALID_BOSS', 'BOSS 筛选无效。');
     }
     if (
       filters.difficulty !== undefined &&
-      !['hard', 'chaos', 'extreme'].includes(filters.difficulty)
+      !(BOSS_DIFFICULTY_IDS as readonly string[]).includes(filters.difficulty)
     ) {
       this.fail(400, 'INVALID_DIFFICULTY', '难度筛选无效。');
     }
@@ -913,8 +1288,8 @@ export class Extras {
     for (const boss of BOSSES) {
       for (const difficulty of [...boss.difficulties].sort(
         (a, b) =>
-          ['hard', 'chaos', 'extreme'].indexOf(a.id) -
-          ['hard', 'chaos', 'extreme'].indexOf(b.id),
+          BOSS_DIFFICULTY_IDS.indexOf(a.id) -
+          BOSS_DIFFICULTY_IDS.indexOf(b.id),
       )) {
         const group = selected.filter(
           (item) =>
@@ -957,7 +1332,6 @@ export class Extras {
       hidden,
     );
     return {
-      rateMode,
       generatedAt: this.nowIso(),
       difficultyGroups,
       bossGroups,
@@ -976,25 +1350,15 @@ export class Extras {
       '金票消耗',
       '银票消耗',
       '获得件数',
-      '实际至少1件概率%',
-      '实际每局期望件数',
-      '预设至少1件概率%',
-      '预设每局期望件数',
-      '当前口径',
-      '当前口径掉率',
+      '单次平均实际掉落',
       '每局平均金票',
       '每局平均银票',
       '每通过次数平均产出',
       '统计时间',
     ];
-    const modeLabel = stats.rateMode === 'at_least_one' ? '按局至少1件' : '按总件数期望';
     const rows: unknown[][] = [];
     for (const bucket of stats.difficultyGroups) {
       for (const drop of bucket.drops) {
-        const currentRate =
-          stats.rateMode === 'at_least_one'
-            ? (drop.actualAtLeastOneRate ?? drop.presetAtLeastOneRate)
-            : (drop.actualExpectedQuantity ?? drop.presetExpectedQuantity);
         rows.push([
           'BOSS+难度',
           bucket.bossName,
@@ -1005,16 +1369,9 @@ export class Extras {
           bucket.goldTickets,
           bucket.silverTickets,
           drop.quantity,
-          percentText(drop.actualAtLeastOneRate),
-          drop.actualExpectedQuantity === null
+          drop.avgPerClear === null
             ? ''
-            : drop.actualExpectedQuantity.toFixed(6).replace(/\.?0+$/, ''),
-          percentText(drop.presetAtLeastOneRate),
-          drop.presetExpectedQuantity === null
-            ? ''
-            : drop.presetExpectedQuantity.toFixed(6).replace(/\.?0+$/, ''),
-          modeLabel,
-          currentRate === null ? '' : (currentRate * 100).toFixed(6).replace(/\.?0+$/, ''),
+            : drop.avgPerClear.toFixed(6).replace(/\.?0+$/, ''),
           bucket.clears > 0 ? (bucket.goldTickets / bucket.clears).toFixed(4).replace(/\.?0+$/, '') : '',
           bucket.clears > 0 ? (bucket.silverTickets / bucket.clears).toFixed(4).replace(/\.?0+$/, '') : '',
           bucket.avgQuantityPerClear === null
@@ -1038,6 +1395,8 @@ export class Extras {
       costResourceId: row.cost_resource_id,
       isHologram: row.is_hologram === 1,
       isCustom: row.is_custom === 1,
+      isConsumable: row.is_consumable === 1,
+      archivedAt: row.archived_at,
       image: row.image,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -1046,7 +1405,11 @@ export class Extras {
 
   listForgeEquipment(): ForgeEquipmentView[] {
     const rows = this.db
-      .prepare('SELECT * FROM equipment_items ORDER BY is_custom ASC, rowid ASC')
+      .prepare(
+        `SELECT * FROM equipment_items
+         WHERE is_consumable = 0 AND archived_at IS NULL
+         ORDER BY is_custom ASC, created_at ASC, rowid ASC`,
+      )
       .all() as unknown as ForgeEquipmentRow[];
     return rows.map((row) => this.equipmentView(row));
   }
@@ -1098,7 +1461,9 @@ export class Extras {
 
   updateForgeEquipment(id: string, input: ForgeEquipmentInput): ForgeEquipmentView {
     const current = this.equipmentRow(id);
-    if (!current) this.fail(404, 'EQUIPMENT_NOT_FOUND', '找不到该装备。');
+    if (!current || current.is_consumable || current.archived_at !== null) {
+      this.fail(404, 'EQUIPMENT_NOT_FOUND', '找不到该装备。');
+    }
     if (
       !current.is_custom &&
       !DEFAULT_GENERIC_EQUIPMENT_IDS.includes(id)
@@ -1139,12 +1504,297 @@ export class Extras {
 
   deleteForgeEquipment(id: string): { deleted: true } {
     const current = this.equipmentRow(id);
-    if (!current) this.fail(404, 'EQUIPMENT_NOT_FOUND', '找不到该装备。');
+    if (!current || current.archived_at !== null) {
+      this.fail(404, 'EQUIPMENT_NOT_FOUND', '找不到该装备。');
+    }
     if (!current.is_custom) {
       this.fail(403, 'BUILTIN_EQUIPMENT_READ_ONLY', '内置装备不可删除。');
     }
-    this.db.prepare('DELETE FROM equipment_items WHERE id = ?').run(id);
+    const nowIso = this.nowIso();
+    this.transaction(() => {
+      this.db
+        .prepare('UPDATE equipment_items SET archived_at = ?, updated_at = ? WHERE id = ?')
+        .run(nowIso, nowIso, id);
+      this.db
+        .prepare('UPDATE equipment_instances SET archived = 1, updated_at = ? WHERE type_id = ?')
+        .run(nowIso, id);
+    });
     return { deleted: true };
+  }
+
+  private instanceRow(id: string): ForgeInstanceRow | undefined {
+    return this.db
+      .prepare('SELECT * FROM equipment_instances WHERE id = ?')
+      .get(id) as unknown as ForgeInstanceRow | undefined;
+  }
+
+  private instanceView(row: ForgeInstanceRow): ForgeInstanceView {
+    return {
+      id: row.id,
+      typeId: row.type_id,
+      label: row.label,
+      seq: row.seq,
+      status: row.status,
+      currentStar: row.current_star,
+      potentialTier: row.potential_tier,
+      note: row.note,
+      archived: row.archived === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listForgeInstances(
+    typeIdValue?: unknown,
+    includeArchived = false,
+  ): ForgeInstanceView[] {
+    const typeId =
+      typeIdValue === undefined || typeIdValue === null || typeIdValue === ''
+        ? null
+        : String(typeIdValue);
+    const rows = (
+      typeId === null
+        ? this.db
+            .prepare(
+              `SELECT i.* FROM equipment_instances i
+               JOIN equipment_items e ON e.id = i.type_id
+               WHERE e.is_hologram = 0
+                 ${includeArchived ? '' : 'AND i.archived = 0'}
+               ORDER BY i.type_id, i.seq`,
+            )
+            .all()
+        : this.db
+            .prepare(
+              `SELECT i.* FROM equipment_instances i
+               JOIN equipment_items e ON e.id = i.type_id
+               WHERE e.is_hologram = 0
+                 AND ${includeArchived ? '' : 'i.archived = 0 AND '}i.type_id = ?
+               ORDER BY i.seq`,
+            )
+            .all(typeId)
+    ) as unknown as ForgeInstanceRow[];
+    return rows.map((row) => this.instanceView(row));
+  }
+
+  private instanceLabelValue(
+    value: unknown,
+    typeId: string,
+    exceptId?: string,
+  ): string {
+    if (typeof value !== 'string') {
+      this.fail(400, 'INVALID_INSTANCE_LABEL', '备件名称必须是文字。');
+    }
+    const label = value.trim();
+    if (!label || label.length > 100) {
+      this.fail(400, 'INVALID_INSTANCE_LABEL', '备件名称需为 1–100 个字符。');
+    }
+    const duplicate = this.db
+      .prepare(
+        `SELECT id FROM equipment_instances
+         WHERE type_id = ? AND archived = 0 AND lower(label) = lower(?) AND id <> ?`,
+      )
+      .get(typeId, label, exceptId ?? '') as unknown as { id: string } | undefined;
+    if (duplicate) {
+      this.fail(409, 'INSTANCE_LABEL_EXISTS', `该装备下已有名为“${label}”的备件。`);
+    }
+    return label;
+  }
+
+  private instanceStatusValue(
+    value: unknown,
+    fallback: ForgeInstanceStatus = 'in_use',
+  ): ForgeInstanceStatus {
+    if (value === undefined) return fallback;
+    if (value === 'in_use' || value === 'backup' || value === 'retired') return value;
+    this.fail(400, 'INVALID_INSTANCE_STATUS', '备件状态只能是使用中、备用或已退役。');
+  }
+
+  private instanceStarValue(value: unknown, fallback = 0): number {
+    if (value === undefined) return fallback;
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value > 30
+    ) {
+      this.fail(400, 'INVALID_INSTANCE_STAR', '当前星级必须是 0–30 的整数。');
+    }
+    return value;
+  }
+
+  private instancePotentialValue(value: unknown, fallback = ''): string {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'string') {
+      this.fail(400, 'INVALID_INSTANCE_POTENTIAL', '潜能必须是文字。');
+    }
+    const text = value.trim();
+    if (text.length > 40) {
+      this.fail(400, 'INVALID_INSTANCE_POTENTIAL', '潜能最多 40 个字符。');
+    }
+    return text;
+  }
+
+  private instanceNoteValue(value: unknown, fallback = ''): string {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'string') {
+      this.fail(400, 'INVALID_INSTANCE_NOTE', '备件备注必须是文字。');
+    }
+    const text = value.trim();
+    if (text.length > 1000) {
+      this.fail(400, 'INVALID_INSTANCE_NOTE', '备件备注最多 1000 个字符。');
+    }
+    return text;
+  }
+
+  createForgeInstance(input: ForgeInstanceInput): ForgeInstanceView {
+    if (!input || typeof input !== 'object') {
+      this.fail(400, 'INVALID_INSTANCE', '备件格式无效。');
+    }
+    if (typeof input.typeId !== 'string' || !input.typeId) {
+      this.fail(400, 'INVALID_INSTANCE', '请选择装备类型。');
+    }
+    const equipment = this.equipmentRow(input.typeId);
+    if (
+      !equipment ||
+      equipment.archived_at !== null ||
+      equipment.is_consumable === 1
+    ) {
+      this.fail(409, 'EQUIPMENT_NOT_AVAILABLE', '该装备不在可用的强化装备池中。');
+    }
+    if (equipment.is_hologram === 1) {
+      this.fail(
+        409,
+        'HOLOGRAM_NO_INSTANCE',
+        '全息装备统一归入“全息装备”汇总，不分备件实例，无需添加备件。',
+      );
+    }
+    const status = this.instanceStatusValue(input.status);
+    const currentStar = this.instanceStarValue(input.currentStar);
+    const potentialTier = this.instancePotentialValue(input.potentialTier);
+    const note = this.instanceNoteValue(input.note);
+    const nowIso = this.nowIso();
+    const id = randomUUID();
+    let result: ForgeInstanceView | null = null;
+    this.transaction(() => {
+      const nextSeq =
+        (
+          this.db
+            .prepare(
+              'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM equipment_instances WHERE type_id = ?',
+            )
+            .get(equipment.id) as unknown as { seq: number }
+        ).seq;
+      const label =
+        input.label === undefined
+          ? this.instanceLabelValue(`${equipment.name} #${nextSeq}`, equipment.id)
+          : this.instanceLabelValue(input.label, equipment.id);
+      this.db
+        .prepare(
+          `INSERT INTO equipment_instances
+            (id, type_id, label, seq, status, current_star, potential_tier,
+             note, archived, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        )
+        .run(
+          id,
+          equipment.id,
+          label,
+          nextSeq,
+          status,
+          currentStar,
+          potentialTier,
+          note,
+          nowIso,
+          nowIso,
+        );
+      result = this.instanceView(this.instanceRow(id)!);
+    });
+    return result!;
+  }
+
+  updateForgeInstance(
+    id: string,
+    input: ForgeInstanceUpdateInput,
+  ): ForgeInstanceView {
+    const current = this.instanceRow(id);
+    if (!current || current.archived === 1) {
+      this.fail(404, 'INSTANCE_NOT_FOUND', '找不到这个备件。');
+    }
+    if (!input || typeof input !== 'object') {
+      this.fail(400, 'INVALID_INSTANCE', '备件更新格式无效。');
+    }
+    const label =
+      input.label === undefined
+        ? current.label
+        : this.instanceLabelValue(input.label, current.type_id, id);
+    const status = this.instanceStatusValue(input.status, current.status);
+    const currentStar = this.instanceStarValue(input.currentStar, current.current_star);
+    const potentialTier = this.instancePotentialValue(
+      input.potentialTier,
+      current.potential_tier,
+    );
+    const note = this.instanceNoteValue(input.note, current.note);
+    this.db
+      .prepare(
+        `UPDATE equipment_instances
+         SET label = ?, status = ?, current_star = ?, potential_tier = ?,
+             note = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(label, status, currentStar, potentialTier, note, this.nowIso(), id);
+    return this.instanceView(this.instanceRow(id)!);
+  }
+
+  deleteForgeInstance(id: string): { deleted: true; recordCount: number } {
+    const current = this.instanceRow(id);
+    if (!current) this.fail(404, 'INSTANCE_NOT_FOUND', '找不到这个备件。');
+    if (current.archived === 1) {
+      return { deleted: true, recordCount: this.forgeRecordCountForInstance(id) };
+    }
+    this.db
+      .prepare(
+        'UPDATE equipment_instances SET archived = 1, updated_at = ? WHERE id = ?',
+      )
+      .run(this.nowIso(), id);
+    return { deleted: true, recordCount: this.forgeRecordCountForInstance(id) };
+  }
+
+  private forgeRecordCountForInstance(instanceId: string): number {
+    return (
+      this.db
+        .prepare('SELECT COUNT(*) AS count FROM forge_records WHERE instance_id = ?')
+        .get(instanceId) as unknown as { count: number }
+    ).count;
+  }
+
+  private defaultInstanceForCreate(equipment: ForgeEquipmentRow): ForgeInstanceRow {
+    const active = this.db
+      .prepare(
+        `SELECT * FROM equipment_instances
+         WHERE type_id = ? AND archived = 0
+         ORDER BY seq LIMIT 1`,
+      )
+      .get(equipment.id) as unknown as ForgeInstanceRow | undefined;
+    if (active) return active;
+    const nextSeq =
+      (
+        this.db
+          .prepare(
+            'SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM equipment_instances WHERE type_id = ?',
+          )
+          .get(equipment.id) as unknown as { seq: number }
+      ).seq;
+    const nowIso = this.nowIso();
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO equipment_instances
+          (id, type_id, label, seq, status, current_star, potential_tier,
+           note, archived, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'in_use', 0, '', '', 0, ?, ?)`,
+      )
+      .run(id, equipment.id, `${equipment.name} #${nextSeq}`, nextSeq, nowIso, nowIso);
+    return this.instanceRow(id)!;
   }
 
   private inventoryTotal(resourceId: 'qcoin' | 'mapae-fragment'): number {
@@ -1292,9 +1942,19 @@ export class Extras {
   }
 
   private viewForgeRecord(row: ForgeRecordRow): ForgeRecordView {
+    const instance = row.instance_id === null ? undefined : this.instanceRow(row.instance_id);
+    if (row.instance_id !== null && !instance) {
+      this.fail(500, 'FORGE_INSTANCE_MISSING', '强化记录引用的备件缺失，请恢复备份。');
+    }
     return {
       id: row.id,
       equipmentId: row.equipment_id,
+      instanceId: instance?.id ?? null,
+      instanceLabel: instance?.label ?? '全息装备（不分备件）',
+      instanceStatus: instance?.status ?? 'in_use',
+      instanceCurrentStar: instance?.current_star ?? 0,
+      instancePotentialTier: instance?.potential_tier ?? '',
+      instanceArchived: instance ? instance.archived === 1 : false,
       equipmentName: row.equipment_name,
       equipmentImage: row.equipment_image,
       isHologram: row.is_hologram === 1,
@@ -1332,7 +1992,17 @@ export class Extras {
       this.fail(400, 'INVALID_FORGE_TYPE', '强化类型无效。');
     }
     const equipment = this.equipmentRow(String(input.equipmentId ?? ''));
-    if (!equipment) this.fail(400, 'EQUIPMENT_NOT_FOUND', '装备不存在。');
+    if (
+      !equipment ||
+      equipment.archived_at !== null ||
+      equipment.is_consumable === 1
+    ) {
+      this.fail(
+        409,
+        'EQUIPMENT_NOT_AVAILABLE',
+        '该装备不在可用的强化装备池中，不能新增强化记录。',
+      );
+    }
     const initial = this.inventoryTotal(equipment.cost_resource_id);
     if (initial <= 0) {
       this.fail(409, 'INVENTORY_INSUFFICIENT', '当前可用资源为 0，无法记录强化消耗。请先在“现有资源”中填写初始库存。');
@@ -1342,16 +2012,38 @@ export class Extras {
     const id = randomUUID();
     const nowIso = this.nowIso();
     this.transaction(() => {
+      let instanceId: string | null = null;
+      if (equipment.is_hologram === 1) {
+        // 全息装备保留具体名称/图标快照，但不进入备件实例层。
+        instanceId = null;
+      } else if (input.instanceId !== undefined && input.instanceId !== null) {
+        if (typeof input.instanceId !== 'string' || !input.instanceId.trim()) {
+          this.fail(400, 'INVALID_INSTANCE', '备件 ID 格式无效。');
+        }
+        const instance = this.instanceRow(input.instanceId);
+        if (!instance) this.fail(404, 'INSTANCE_NOT_FOUND', '找不到所选备件。');
+        if (instance.type_id !== equipment.id) {
+          this.fail(409, 'INSTANCE_TYPE_MISMATCH', '所选备件不属于这个装备类型。');
+        }
+        if (instance.archived === 1) {
+          this.fail(409, 'INSTANCE_ARCHIVED', '该备件已归档，不能新增强化记录。');
+        }
+        instanceId = instance.id;
+      } else {
+        instanceId = this.defaultInstanceForCreate(equipment).id;
+      }
       this.db
         .prepare(
           `INSERT INTO forge_records
-            (id, equipment_id, equipment_name, equipment_image, is_hologram,
-             resource_id, type, note, initial_quantity, total_consumed, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            (id, equipment_id, instance_id, equipment_name, equipment_image,
+             is_hologram, resource_id, type, note, initial_quantity,
+             total_consumed, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
           equipment.id,
+          instanceId,
           equipment.name,
           equipment.image,
           equipment.is_hologram,
@@ -1474,15 +2166,16 @@ export class Extras {
     });
     const groups = new Map<string, ForgeEquipmentSummary>();
     for (const record of filtered) {
-      const key = `${record.equipmentId}|${record.equipmentName}`;
+      // 普通装备以类型聚合（多个备件不重复计数）；所有全息装备统一归入“全息装备”一项。
+      const key = record.isHologram ? 'hologram' : record.equipmentId;
       let group = groups.get(key);
       if (!group) {
         group = {
-          equipmentId: record.equipmentId,
-          equipmentName: record.equipmentName,
-          equipmentImage: record.equipmentImage,
+          equipmentId: record.isHologram ? 'hologram' : record.equipmentId,
+          equipmentName: record.isHologram ? '全息装备' : record.equipmentName,
+          equipmentImage: record.isHologram ? null : record.equipmentImage,
           isHologram: record.isHologram,
-          resourceId: record.resourceId,
+          resourceId: record.isHologram ? 'mixed' : record.resourceId,
           star: 0,
           potential: 0,
           spark: 0,
@@ -1520,7 +2213,209 @@ export class Extras {
   }
 
   /**
-   * 只读资源台账：已确认的刷怪/爬塔/BOSS/分解获取、BOSS/强化消耗，以及当前库存。
+   * 手动使用/破碎：只减少当前库存并写一条独立流水，不回写历史累计获取。
+   * 任意校验或库存不足会在事务内整笔回滚。
+   */
+  consumeInventory(raw: unknown): InventoryConsumptionDetail {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.fail(400, 'INVALID_CONSUMPTION', '使用/破碎内容格式无效。');
+    }
+    const input = raw as {
+      resourceId?: unknown;
+      variantId?: unknown;
+      quantity?: unknown;
+      action?: unknown;
+      rewardResourceId?: unknown;
+    };
+    if (typeof input.resourceId !== 'string') {
+      this.fail(400, 'INVALID_CONSUMPTION', '请选择要使用或丢失的资源。');
+    }
+    const resource = this.db
+      .prepare('SELECT id, name, category, kind FROM resources WHERE id = ?')
+      .get(input.resourceId) as
+      | { id: string; name: string; category: string; kind: string }
+      | undefined;
+    if (!resource) {
+      this.fail(404, 'RESOURCE_NOT_FOUND', '找不到这个物品。');
+    }
+    const expectedAction = manualConsumptionAction(resource);
+    if (expectedAction === null) {
+      this.fail(
+        400,
+        'MANUAL_CONSUMPTION_EXCLUDED',
+        `“${resource.name}”已有独立消耗台账，或按既有强化/分解口径处理，不通过手动使用/丢失扣减。`,
+      );
+    }
+    if (
+      input.action !== undefined &&
+      (typeof input.action !== 'string' || input.action !== expectedAction)
+    ) {
+      this.fail(
+        400,
+        'INVALID_CONSUMPTION_ACTION',
+        expectedAction === 'lost'
+          ? `“${resource.name}”属于装备/饰品/BOSS 掉落装备，只能记录丢失。`
+          : `“${resource.name}”只能记录使用。`,
+      );
+    }
+    const variantId =
+      input.variantId === undefined || input.variantId === null
+        ? null
+        : input.variantId;
+    let variantLabel: string | null = null;
+    let faceValue: number | null = null;
+    if (variantId !== null) {
+      this.fail(400, 'VARIANT_NOT_SUPPORTED', `“${resource.name}”不支持规格。`);
+    }
+    const quantity = this.optionalInt(input.quantity, '使用/丢失数量', 1, Number.MAX_SAFE_INTEGER);
+    if (quantity === null) {
+      this.fail(400, 'INVALID_CONSUMPTION_QUANTITY', '使用/丢失数量必须是大于 0 的整数。');
+    }
+    const normalizedQuantity = quantity * (faceValue ?? 1);
+    if (!Number.isSafeInteger(normalizedQuantity)) {
+      this.fail(400, 'QUANTITY_OVERFLOW', '使用/丢失数量超出可安全记录的范围。');
+    }
+    const action: InventoryConsumptionAction = expectedAction;
+    const note = consumptionNote(action, resource.id);
+    const goldGained = isAllotmentCard(resource.id)
+      ? quantity * ALLOTMENT_CARD_GOLD_PER_CARD
+      : null;
+    if (goldGained !== null && !Number.isSafeInteger(goldGained)) {
+      this.fail(400, 'QUANTITY_OVERFLOW', '分配卡兑换的金币数量超出可安全记录的范围。');
+    }
+    let rewardResourceId: string | null = null;
+    let rewardResourceName: string | null = null;
+    let rewardQuantity: number | null = null;
+    let rewardInventoryVariantId: string | null = null;
+    if (resource.id === BOSS_CHAOTIC_BOX_RESOURCE_ID) {
+      const selected = input.rewardResourceId;
+      if (
+        typeof selected !== 'string' ||
+        !(BOSS_CHAOTIC_BOX_CHOICE_IDS as readonly string[]).includes(selected)
+      ) {
+        this.fail(
+          400,
+          'CHAOTIC_BOX_CHOICE_REQUIRED',
+          '使用混沌漆黑饰品箱时，必须手动选择 7 项中的 1 件作为实际获得的物品。',
+        );
+      }
+      const reward = this.db
+        .prepare('SELECT id, name FROM resources WHERE id = ?')
+        .get(selected) as unknown as { id: string; name: string } | undefined;
+      if (!reward) this.fail(400, 'REWARD_RESOURCE_NOT_FOUND', '找不到所选的开箱奖励物品。');
+      rewardResourceId = reward.id;
+      rewardResourceName = reward.name;
+      rewardQuantity = quantity;
+      rewardInventoryVariantId = null;
+    } else if (resource.id === BOSS_GIANT_MASS_RESOURCE_ID) {
+      rewardQuantity = quantity * BOSS_GIANT_MASS_QCOIN_VALUE;
+      if (!Number.isSafeInteger(rewardQuantity)) {
+        this.fail(400, 'QUANTITY_OVERFLOW', '巨型奎纳水晶块折算的 Q币数量超出可记录范围。');
+      }
+      const reward = this.db
+        .prepare("SELECT name FROM resources WHERE id = 'qcoin'")
+        .get() as unknown as { name: string } | undefined;
+      rewardResourceId = 'qcoin';
+      rewardResourceName = reward?.name ?? 'Q币';
+      // 每个巨型奎纳水晶块使用后获得 100 颗 Q币，以 Q币 ×100 规格入账。
+      rewardInventoryVariantId = 'qcoin-100';
+    }
+    const nowIso = this.nowIso();
+    let insertedId = 0;
+    this.transaction(() => {
+      const current = this.db
+        .prepare(
+          'SELECT id, quantity FROM inventory WHERE resource_id = ? AND variant_id IS ?',
+        )
+        .get(resource.id, variantId) as
+        | { id: number; quantity: number }
+        | undefined;
+      const held = current?.quantity ?? 0;
+      if (!current || held < quantity) {
+        this.fail(
+          409,
+          'INVENTORY_INSUFFICIENT',
+          `现有资源中的“${resource.name}${variantLabel ? ` · ${variantLabel}` : ''}”不足（需要使用 ${quantity}，当前 ${held}）。`,
+        );
+      }
+      const next = held - quantity;
+      this.db
+        .prepare('UPDATE inventory SET quantity = ?, updated_at = ? WHERE id = ?')
+        .run(next, nowIso, current.id);
+      const result = this.db
+        .prepare(
+          `INSERT INTO inventory_consumptions
+            (resource_id, variant_id, quantity, normalized_quantity,
+             face_value_snapshot, resource_name_snapshot, variant_label_snapshot,
+             action, note, created_at, reward_resource_id, reward_quantity)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          resource.id,
+          variantId,
+          quantity,
+          normalizedQuantity,
+          faceValue,
+          resource.name,
+          variantLabel,
+          action,
+          note,
+          nowIso,
+          rewardResourceId,
+          rewardQuantity,
+        );
+      insertedId = Number(result.lastInsertRowid);
+      if (goldGained !== null && goldGained > 0) {
+        this.addInventory('mesos', null, goldGained);
+        const gold = this.db
+          .prepare("SELECT name FROM resources WHERE id = 'mesos'")
+          .get() as unknown as { name: string } | undefined;
+        this.db
+          .prepare(
+            `INSERT INTO inventory_exchanges
+              (source_resource_id, source_name_snapshot, source_quantity,
+               target_resource_id, target_name_snapshot, target_quantity, note, created_at)
+             VALUES (?, ?, ?, 'mesos', ?, ?, ?, ?)`,
+          )
+          .run(
+            resource.id,
+            resource.name,
+            quantity,
+            gold?.name ?? '金币',
+            goldGained,
+            note,
+            nowIso,
+          );
+      }
+      if (rewardResourceId !== null && rewardQuantity !== null) {
+        this.addInventory(
+          rewardResourceId,
+          rewardInventoryVariantId,
+          rewardInventoryVariantId === 'qcoin-100' ? quantity : rewardQuantity,
+        );
+      }
+    });
+    return {
+      id: insertedId,
+      time: nowIso,
+      resourceId: resource.id,
+      resourceName: resource.name,
+      variantId,
+      variantLabel,
+      quantity,
+      normalizedQuantity,
+      faceValue,
+      action,
+      note,
+      goldGained,
+      rewardResourceId,
+      rewardResourceName,
+      rewardQuantity,
+    };
+  }
+
+  /**
+   * 只读资源台账：已确认的刷怪/爬塔/BOSS/分解获取、BOSS/强化/手动消耗，以及当前库存。
    * 手动改库存只影响 currentQuantity，永远不会回写历史获取或消耗。
    */
   getResourceLedger(): ResourceLedgerResponse {
@@ -1539,6 +2434,9 @@ export class Extras {
         totalConsumed: 0,
         bossTicketConsumed: 0,
         forgeConsumed: 0,
+        manualConsumed: 0,
+        exchangeAcquired: 0,
+        rewardAcquired: 0,
         currentQuantity: 0,
         currentRecorded: false,
       });
@@ -1546,13 +2444,15 @@ export class Extras {
     const addAcquired = (
       resourceId: string,
       quantity: number,
-      kind: 'direct' | 'boss' | 'dismantled',
+      kind: 'direct' | 'boss' | 'dismantled' | 'exchange' | 'reward',
     ) => {
       if (!ids.has(resourceId) || quantity <= 0) return;
       const entry = totals.get(resourceId)!;
       entry.totalAcquired += quantity;
       if (kind === 'direct') entry.directAcquired += quantity;
       else if (kind === 'boss') entry.bossAcquired += quantity;
+      else if (kind === 'exchange') entry.exchangeAcquired += quantity;
+      else if (kind === 'reward') entry.rewardAcquired += quantity;
       else entry.dismantledQcoinAcquired += quantity;
     };
 
@@ -1598,7 +2498,27 @@ export class Extras {
     );
     for (const record of bossRecords) {
       for (const line of record.loot) {
+        // 两种特殊开箱物品在结算时直接换算为奖励：饰品箱 → 玩家自选的 7 项之一；
+        // 巨型奎纳水晶块 → Q币 ×100。台账按实际入账的奖励统计。
+        if (
+          line.resourceId === BOSS_CHAOTIC_BOX_RESOURCE_ID ||
+          line.resourceId === BOSS_GIANT_MASS_RESOURCE_ID
+        ) {
+          continue;
+        }
         addAcquired(line.resourceId, line.normalizedQuantity, 'boss');
+      }
+      for (const choice of record.chaoticBoxChoices) {
+        addAcquired(choice.resourceId, choice.quantity, 'boss');
+      }
+      const giantMassCount = record.loot
+        .filter((line) => line.resourceId === BOSS_GIANT_MASS_RESOURCE_ID)
+        .reduce((sum, line) => sum + line.quantity, 0);
+      if (giantMassCount > 0) {
+        addAcquired('qcoin', giantMassCount * 100, 'boss');
+      }
+      if (record.dismantledQcoin !== null && record.dismantledQcoin > 0) {
+        addAcquired('qcoin', record.dismantledQcoin, 'dismantled');
       }
     }
 
@@ -1649,6 +2569,97 @@ export class Extras {
     }
     forgeDetails.sort((a, b) => b.time.localeCompare(a.time));
 
+    const manualRows = this.db
+      .prepare(
+        `SELECT ic.id, ic.resource_id, ic.variant_id, ic.quantity, ic.normalized_quantity,
+                ic.face_value_snapshot, ic.resource_name_snapshot,
+                ic.variant_label_snapshot, ic.action, ic.note, ic.created_at,
+                ic.reward_resource_id, ic.reward_quantity,
+                r.name AS reward_resource_name
+         FROM inventory_consumptions ic
+         LEFT JOIN resources r ON r.id = ic.reward_resource_id
+         ORDER BY ic.created_at DESC, ic.id DESC`,
+      )
+      .all() as unknown as {
+      id: number;
+      resource_id: string;
+      variant_id: string | null;
+      quantity: number;
+      normalized_quantity: number;
+      face_value_snapshot: number | null;
+      resource_name_snapshot: string;
+      variant_label_snapshot: string | null;
+      action: InventoryConsumptionAction;
+      note: InventoryConsumptionDetail['note'];
+      created_at: string;
+      reward_resource_id: string | null;
+      reward_quantity: number | null;
+      reward_resource_name: string | null;
+    }[];
+    const manualDetails: InventoryConsumptionDetail[] = manualRows.map((row) => {
+      const entry = totals.get(row.resource_id);
+      if (entry) {
+        entry.totalConsumed += row.normalized_quantity;
+        entry.manualConsumed += row.normalized_quantity;
+      }
+      if (row.reward_resource_id !== null && row.reward_quantity !== null) {
+        addAcquired(row.reward_resource_id, row.reward_quantity, 'reward');
+      }
+      return {
+        id: row.id,
+        time: row.created_at,
+        resourceId: row.resource_id,
+        resourceName: row.resource_name_snapshot,
+        variantId: row.variant_id,
+        variantLabel: row.variant_label_snapshot,
+        quantity: row.quantity,
+        normalizedQuantity: row.normalized_quantity,
+        faceValue: row.face_value_snapshot,
+        action: row.action,
+        note: row.note,
+        goldGained:
+          row.note === '使用分配卡换取金币'
+            ? row.quantity * ALLOTMENT_CARD_GOLD_PER_CARD
+            : null,
+        rewardResourceId: row.reward_resource_id,
+        rewardResourceName: row.reward_resource_name,
+        rewardQuantity: row.reward_quantity,
+      };
+    });
+
+    const exchangeRows = this.db
+      .prepare(
+        `SELECT id, source_resource_id, source_name_snapshot, source_quantity,
+                target_resource_id, target_name_snapshot, target_quantity, note, created_at
+         FROM inventory_exchanges
+         ORDER BY created_at DESC, id DESC`,
+      )
+      .all() as unknown as {
+      id: number;
+      source_resource_id: string;
+      source_name_snapshot: string;
+      source_quantity: number;
+      target_resource_id: string;
+      target_name_snapshot: string;
+      target_quantity: number;
+      note: string;
+      created_at: string;
+    }[];
+    const exchangeDetails: InventoryExchangeDetail[] = exchangeRows.map((row) => {
+      addAcquired(row.target_resource_id, row.target_quantity, 'exchange');
+      return {
+        id: row.id,
+        time: row.created_at,
+        sourceResourceId: row.source_resource_id,
+        sourceResourceName: row.source_name_snapshot,
+        sourceQuantity: row.source_quantity,
+        targetResourceId: row.target_resource_id,
+        targetResourceName: row.target_name_snapshot,
+        targetQuantity: row.target_quantity,
+        note: row.note,
+      };
+    });
+
     const inventoryRows = this.db
       .prepare(
         `SELECT i.resource_id, i.quantity, COALESCE(v.face_value, 1) AS face_value
@@ -1672,6 +2683,8 @@ export class Extras {
       entries: [...totals.values()],
       bossTicketConsumptions: ticketDetails,
       forgeConsumptions: forgeDetails,
+      inventoryConsumptions: manualDetails,
+      inventoryExchanges: exchangeDetails,
     };
   }
 

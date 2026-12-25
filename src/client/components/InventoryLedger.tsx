@@ -3,6 +3,7 @@ import { FORGE_TYPES } from '../../shared/forge.ts';
 import type {
   BossTicketConsumptionDetail,
   ForgeConsumptionDetail,
+  InventoryConsumptionDetail,
   ResourceLedgerEntry,
   ResourceLedgerResponse,
   ResourceView,
@@ -170,6 +171,141 @@ function QcoinConsumptionDetails({ details }: { details: ForgeConsumptionDetail[
   );
 }
 
+function ManualConsumptionDetails({
+  resource,
+  details,
+}: {
+  resource: ResourceView;
+  details: InventoryConsumptionDetail[];
+}) {
+  const rows = details.filter((item) => item.resourceId === resource.id);
+  if (rows.length === 0) return null;
+  const total = rows.reduce(
+    (sum, item) =>
+      sum + (resource.kind === 'qcoin' ? item.normalizedQuantity : item.quantity),
+    0,
+  );
+  return (
+    <details className="inventory-consumption-details">
+      <summary>
+        手动使用／丢失详情 · 累计 {numberText(total)}{' '}
+        {resource.kind === 'qcoin' ? 'Q币' : resource.name} · {rows.length} 条
+      </summary>
+      <div className="inventory-consumption-body">
+        <p className="inventory-consumption-total">
+          这些记录只减少当前持有量，不会冲减“历史累计总获取”。
+        </p>
+        <div className="inventory-consumption-table-wrap">
+          <table className="inventory-consumption-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>操作</th>
+                <th>物品</th>
+                <th>数量</th>
+                <th>备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((item) => (
+                <tr key={item.id}>
+                  <td>{formatDateTime(item.time)}</td>
+                  <td>
+                    {item.action === 'break'
+                      ? '破碎（旧版记录）'
+                      : item.action === 'lost'
+                        ? '丢失'
+                        : '使用'}
+                  </td>
+                  <td>
+                    {item.resourceName}
+                    {item.variantLabel && (
+                      <small className="muted-tag">{item.variantLabel}</small>
+                    )}
+                  </td>
+                  <td>
+                    {item.action === 'lost' || item.action === 'break'
+                      ? `${numberText(item.quantity)} ${item.resourceName}`
+                      : numberText(item.quantity)}
+                    {resource.kind === 'qcoin' &&
+                      `（折合 ${numberText(item.normalizedQuantity)} Q币）`}
+                    {item.goldGained !== null && (
+                      <small className="muted-tag">
+                        金币 +{numberText(item.goldGained)}
+                      </small>
+                    )}
+                    {item.rewardResourceId !== null && item.rewardQuantity !== null && (
+                      <small className="muted-tag">
+                        获得 {item.rewardResourceName ?? item.rewardResourceId} +{numberText(item.rewardQuantity)}
+                      </small>
+                    )}
+                  </td>
+                  <td>{item.note}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  );
+}
+
+function ExchangeAcquisitionDetails({
+  resourceId,
+  details,
+}: {
+  resourceId: string;
+  details: ResourceLedgerResponse['inventoryExchanges'];
+}) {
+  if (resourceId !== 'mesos' && resourceId !== 'allotment-card') return null;
+  const rows = details.filter((item) =>
+    resourceId === 'mesos'
+      ? item.targetResourceId === 'mesos'
+      : item.sourceResourceId === resourceId,
+  );
+  if (rows.length === 0) return null;
+  const goldTotal = rows.reduce((sum, item) => sum + item.targetQuantity, 0);
+  const cardsTotal = rows.reduce((sum, item) => sum + item.sourceQuantity, 0);
+  return (
+    <details className="inventory-consumption-details">
+      <summary>
+        分配卡兑换获取详情 · 累计 {numberText(goldTotal)} 金币 · {rows.length} 条
+      </summary>
+      <div className="inventory-consumption-body">
+        <p className="inventory-consumption-total">
+          使用分配卡 {numberText(cardsTotal)} 张，按每张 2,500,000 金币计入兑换获取；
+          金币增加计入历史累计总获取，不会冲减原有库存。
+        </p>
+        <div className="inventory-consumption-table-wrap">
+          <table className="inventory-consumption-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>来源</th>
+                <th>消耗分配卡</th>
+                <th>获得金币</th>
+                <th>备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((item) => (
+                <tr key={item.id}>
+                  <td>{formatDateTime(item.time)}</td>
+                  <td>{item.sourceResourceName}</td>
+                  <td>{numberText(item.sourceQuantity)} 张</td>
+                  <td>{numberText(item.targetQuantity)} 金币</td>
+                  <td>{item.note}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+  );
+}
+
 export function InventoryLedger({
   resource,
   ledger,
@@ -209,6 +345,11 @@ export function InventoryLedger({
           历史累计分解获得：{numberText(entry.dismantledQcoinAcquired)} Q币（已并入单颗库存）
         </p>
       )}
+      {resource.id === 'mesos' && entry.exchangeAcquired > 0 && (
+        <p className="inventory-ledger-breakdown">
+          其中分配卡兑换获取：{numberText(entry.exchangeAcquired)} 金币
+        </p>
+      )}
       {ticketResourceId && (
         <TicketConsumptionDetails
           resourceId={ticketResourceId}
@@ -217,6 +358,14 @@ export function InventoryLedger({
         />
       )}
       {resource.id === 'qcoin' && <QcoinConsumptionDetails details={ledger.forgeConsumptions} />}
+      <ManualConsumptionDetails
+        resource={resource}
+        details={ledger.inventoryConsumptions ?? []}
+      />
+      <ExchangeAcquisitionDetails
+        resourceId={resource.id}
+        details={ledger.inventoryExchanges ?? []}
+      />
     </div>
   );
 }

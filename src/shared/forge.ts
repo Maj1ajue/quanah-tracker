@@ -1,12 +1,19 @@
 import { BOSS_DROP_RESOURCE_SEEDS } from './boss.ts';
 
 export type ForgeType = 'star' | 'potential' | 'spark';
+export type ForgeInstanceStatus = 'in_use' | 'backup' | 'retired';
 
 export const FORGE_TYPES: { value: ForgeType; label: string; maxNodes: number }[] = [
   { value: 'star', label: '上星', maxNodes: 6 },
   { value: 'potential', label: '洗潜能', maxNodes: 6 },
   { value: 'spark', label: '上火花', maxNodes: 1 },
 ];
+
+export const FORGE_INSTANCE_STATUS_LABELS: Record<ForgeInstanceStatus, string> = {
+  in_use: '使用中',
+  backup: '备用',
+  retired: '已退役',
+};
 
 export function forgeTypeLabel(type: ForgeType): string {
   return FORGE_TYPES.find((item) => item.value === type)?.label ?? type;
@@ -18,6 +25,8 @@ export interface ForgeEquipmentView {
   costResourceId: 'qcoin' | 'mapae-fragment';
   isHologram: boolean;
   isCustom: boolean;
+  isConsumable: boolean;
+  archivedAt: string | null;
   image: string | null;
   createdAt: string;
   updatedAt: string;
@@ -38,6 +47,13 @@ export interface ForgeNodeView {
 export interface ForgeRecordView {
   id: string;
   equipmentId: string;
+  /** 普通装备绑定备件实例；全息装备不分备件，恒为 null。 */
+  instanceId: string | null;
+  instanceLabel: string;
+  instanceStatus: ForgeInstanceStatus;
+  instanceCurrentStar: number;
+  instancePotentialTier: string;
+  instanceArchived: boolean;
   equipmentName: string;
   equipmentImage: string | null;
   isHologram: boolean;
@@ -53,8 +69,41 @@ export interface ForgeRecordView {
 
 export interface ForgeRecordInput {
   equipmentId: string;
+  /** 旧调用可以省略，由服务端绑定该类型的默认实例。 */
+  instanceId?: string;
   type: ForgeType;
   nodes: ForgeNodeInput[];
+  note?: string;
+}
+
+export interface ForgeInstanceView {
+  id: string;
+  typeId: string;
+  label: string;
+  seq: number;
+  status: ForgeInstanceStatus;
+  currentStar: number;
+  potentialTier: string;
+  note: string;
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ForgeInstanceInput {
+  typeId: string;
+  label?: string;
+  status?: ForgeInstanceStatus;
+  currentStar?: number;
+  potentialTier?: string;
+  note?: string;
+}
+
+export interface ForgeInstanceUpdateInput {
+  label?: string;
+  status?: ForgeInstanceStatus;
+  currentStar?: number;
+  potentialTier?: string;
   note?: string;
 }
 
@@ -77,7 +126,8 @@ export interface ForgeEquipmentSummary extends ForgeCurrencyTotals {
   equipmentName: string;
   equipmentImage: string | null;
   isHologram: boolean;
-  resourceId: 'qcoin' | 'mapae-fragment';
+  /** 全息装备统一汇总可能同时包含 Q币与马牌，此时为 mixed。 */
+  resourceId: 'qcoin' | 'mapae-fragment' | 'mixed';
   star: number;
   potential: number;
   spark: number;
@@ -154,7 +204,13 @@ function buildForgeEquipmentSeeds(): ForgeEquipmentSeed[] {
     });
   };
 
+  const nonForgeDropIds = new Set([
+    'berserked',
+    'chaotic-pitched-accessory-box',
+    'giant-quanah-crystal-mass',
+  ]);
   for (const resource of BOSS_DROP_RESOURCE_SEEDS) {
+    if (nonForgeDropIds.has(resource.id)) continue;
     add(resource.name, resource.name, {
       sourceName: BOSS_DROP_ICON_SOURCES[resource.id] ?? resource.name,
     });

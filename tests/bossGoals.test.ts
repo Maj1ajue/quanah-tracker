@@ -26,7 +26,7 @@ function setup() {
 }
 
 describe('BOSS 物品获取目标', () => {
-  it('默认关联第一个预设，理论估算按当前加成与自动门票计算', () => {
+  it('默认关联第一个预设；无历史样本时显示样本不足，不再用理论掉率估算', () => {
     const { h } = setup();
     const catalog = h.ledger.getCatalog();
     const resource = catalog.resources.find((item) => item.id === 'magic-eyepatch')!;
@@ -48,18 +48,30 @@ describe('BOSS 物品获取目标', () => {
       resource: hugeFear,
       inventory: h.ledger.getInventory(),
       bossStats: null,
-      loadoutDropRateBp: null,
     });
     expect(hugeFearProgress).toMatchObject({
-      baseRateBp: 200,
-      calculatedRateBp: 200,
-      theoryClears: 50,
-      theoryTickets: 100,
       defaultTicketsPerClear: 2,
       ticketResourceName: '银票',
-      estimateSource: 'theory',
+      ticketsPerClear: 2,
+      actualClears: 0,
+      actualGoldTickets: 0,
+      actualSilverTickets: 0,
+      actualDropQuantity: 0,
+      avgDropPerClear: null,
+      estimatedClears: null,
+      estimatedTickets: null,
+      estimateSource: 'insufficient',
       status: 'insufficient_samples',
     });
+    for (const legacyField of [
+      'baseRateBp',
+      'calculatedRateBp',
+      'theoryClears',
+      'theoryTickets',
+      'loadoutDropRateBp',
+    ]) {
+      expect(legacyField in hugeFearProgress).toBe(false);
+    }
     const goal = newBossGoal({
       resourceId: 'magic-eyepatch',
       bossId: 'damien',
@@ -71,37 +83,28 @@ describe('BOSS 物品获取目标', () => {
       resource,
       inventory: h.ledger.getInventory(),
       bossStats: null,
-      loadoutDropRateBp: null,
     });
     expect(progress).toMatchObject({
       current: 0,
       remaining: 10,
       inventoryRecorded: false,
-      baseRateBp: 800,
-      calculatedRateBp: 800,
-      theoryClears: 125,
-      theoryTickets: 250,
       ticketResourceName: '银票',
       defaultTicketsPerClear: 2,
       ticketsPerClear: 2,
       ticketManual: false,
-      estimateSource: 'theory',
+      estimateSource: 'insufficient',
       status: 'insufficient_samples',
+      estimatedClears: null,
+      estimatedTickets: null,
     });
-    const boosted = computeBossGoalProgress(goal, {
-      resource,
-      inventory: h.ledger.getInventory(),
-      bossStats: null,
-      loadoutDropRateBp: 33300,
-    });
-    expect(boosted.calculatedRateBp).toBe(3464);
-    expect(boosted.theoryClears).toBeCloseTo(10 / 0.3464, 6);
-    expect(boosted.theoryTickets).toBeCloseTo((10 / 0.3464) * 2, 6);
   });
 
-  it('历史样本优先、实际通过次数、门票修正与达成停止估算', () => {
+  it('历史实际单次平均掉落估算、实际通过次数、门票修正与达成停止估算', () => {
     const { h, extras } = setup();
-    h.ledger.updateInventory([{ resourceId: 'silver-ticket', quantity: 100 }]);
+    h.ledger.updateInventory([
+      { resourceId: 'silver-ticket', quantity: 100 },
+      { resourceId: 'gold-ticket', quantity: 100 },
+    ]);
     const record = extras.createBossRecord({
       bossId: 'gloom',
       difficulty: 'chaos',
@@ -124,18 +127,15 @@ describe('BOSS 物品获取目标', () => {
       resource,
       inventory: h.ledger.getInventory(),
       bossStats: extras.getBossStats(),
-      loadoutDropRateBp: null,
     });
     expect(progress.current).toBe(1);
     expect(progress.remaining).toBe(1);
     expect(progress.inventoryRecorded).toBe(true);
     expect(progress.actualClears).toBe(2);
     expect(progress.actualSilverTickets).toBe(4);
-    expect(progress.recordedDropClears).toBe(2);
-    expect(progress.actualAtLeastOneRate).toBe(0.5);
-    expect(progress.actualExpectedQuantity).toBe(0.5);
-    expect(progress.historyAtLeastClears).toBe(2);
-    expect(progress.historyExpectedClears).toBe(2);
+    expect(progress.actualGoldTickets).toBe(0);
+    expect(progress.actualDropQuantity).toBe(1);
+    expect(progress.avgDropPerClear).toBe(0.5);
     expect(progress.estimatedClears).toBe(2);
     expect(progress.estimatedTickets).toBe(6);
     expect(progress.estimateSource).toBe('history');
@@ -149,7 +149,6 @@ describe('BOSS 物品获取目标', () => {
       resource,
       inventory: h.ledger.getInventory(),
       bossStats: extras.getBossStats(),
-      loadoutDropRateBp: null,
     });
     expect(achieved.remaining).toBe(0);
     expect(achieved.status).toBe('achieved');
@@ -158,7 +157,7 @@ describe('BOSS 物品获取目标', () => {
     expect(achieved.estimatedTickets).toBe(0);
   });
 
-  it('无预设关联且未知掉率时显示待补充，不阻塞实际通过次数', () => {
+  it('无预设关联与无样本时显示样本不足；平均掉落为 0 时也不估算', () => {
     const { h, extras } = setup();
     const resource = h.ledger
       .getCatalog()
@@ -175,13 +174,36 @@ describe('BOSS 物品获取目标', () => {
       resource,
       inventory: h.ledger.getInventory(),
       bossStats: extras.getBossStats(),
-      loadoutDropRateBp: null,
     });
-    expect(progress.baseRateBp).toBeNull();
-    expect(progress.estimateSource).toBe('unknown');
-    expect(progress.status).toBe('rate_pending');
+    expect(progress.estimateSource).toBe('insufficient');
+    expect(progress.status).toBe('insufficient_samples');
     expect(progress.estimatedClears).toBeNull();
     expect(progress.estimatedTickets).toBeNull();
+
+    // 有已确认通过，但该物品历史实际掉落为 0：仍显示样本不足，不猜测。
+    h.ledger.updateInventory([
+      { resourceId: 'silver-ticket', quantity: 100 },
+      { resourceId: 'gold-ticket', quantity: 100 },
+    ]);
+    const noDrop = extras.createBossRecord({
+      bossId: 'black-mage',
+      difficulty: 'hard',
+      clears: 2,
+      entries: [],
+    });
+    extras.finalizeBossRecord(noDrop.id);
+    const zeroDrop = computeBossGoalProgress(goal, {
+      resource,
+      inventory: h.ledger.getInventory(),
+      bossStats: extras.getBossStats(),
+    });
+    expect(zeroDrop.actualClears).toBe(2);
+    expect(zeroDrop.actualDropQuantity).toBe(0);
+    expect(zeroDrop.avgDropPerClear).toBe(0);
+    expect(zeroDrop.estimatedClears).toBeNull();
+    expect(zeroDrop.estimatedTickets).toBeNull();
+    expect(zeroDrop.estimateSource).toBe('zero-drop');
+    expect(zeroDrop.status).toBe('insufficient_samples');
   });
 });
 

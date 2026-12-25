@@ -10,6 +10,7 @@ import {
 import type {
   CatalogResponse,
   InventoryChangeInput,
+  InventoryConsumptionDetail,
   InventoryResponse,
   OcrExpResult,
   ResourceLedgerResponse,
@@ -27,6 +28,20 @@ import { prepareExpScreenshot } from '../expImport.ts';
 import { Icon } from '../icons.tsx';
 import { ResourceIcon } from '../components/ResourceIcon.tsx';
 import { InventoryLedger } from '../components/InventoryLedger.tsx';
+import {
+  BackpackImport,
+  type BackpackRecognizedItem,
+} from '../components/BackpackImport.tsx';
+import {
+  ALLOTMENT_CARD_GOLD_PER_CARD,
+  manualConsumptionAction,
+} from '../../shared/consumption.ts';
+import {
+  BOSS_CHAOTIC_BOX_CHOICES,
+  BOSS_CHAOTIC_BOX_RESOURCE_ID,
+  BOSS_GIANT_MASS_QCOIN_VALUE,
+  BOSS_GIANT_MASS_RESOURCE_ID,
+} from '../../shared/boss.ts';
 import { formatQuantity, lootKey } from '../loot.ts';
 import { efficiencyFromStats, formatGoalDuration } from '../goals.ts';
 import {
@@ -37,6 +52,7 @@ import {
 } from '../ui.tsx';
 import {
   formatDateTime,
+  normalizeCountInput,
   parseCountInput,
   parsePercentToMillionths,
   percentMillionthsToInput,
@@ -96,6 +112,9 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
   const [search, setSearch] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
   const [ocrPreview, setOcrPreview] = useState<OcrPreviewState | null>(null);
+  const [consumingResource, setConsumingResource] = useState<ResourceView | null>(
+    null,
+  );
   const fileRef = useRef<HTMLInputElement>(null);
 
   const applyInventory = useCallback((response: InventoryResponse) => {
@@ -208,6 +227,22 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
       resource.aliases.toLowerCase().includes(needle) ||
       (categories.get(resource.category) ?? '').includes(needle),
   );
+  const backpackAllowedIds = useMemo(
+    () => resources.map((resource) => resource.id),
+    [resources],
+  );
+
+  function applyBackpackItems(items: BackpackRecognizedItem[]) {
+    setForm((current) => {
+      const values = { ...current.values };
+      for (const item of items) {
+        values[lootKey(item.resourceId, item.variantId)] = String(item.quantity);
+      }
+      return { ...current, values };
+    });
+    setDirty(true);
+    setError(null);
+  }
 
   function markDirty() {
     setDirty(true);
@@ -215,7 +250,10 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
   }
 
   function setValue(key: string, value: string) {
-    setForm((current) => ({ ...current, values: { ...current.values, [key]: value } }));
+    setForm((current) => ({
+      ...current,
+      values: { ...current.values, [key]: normalizeCountInput(value) },
+    }));
     markDirty();
   }
 
@@ -379,6 +417,12 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
     }
   }
 
+  async function afterConsume() {
+    setConsumingResource(null);
+    await load();
+    window.dispatchEvent(new Event('quanah-craze:inventory-change'));
+  }
+
   async function handleScreenshot(file: File) {
     setOcrBusy(true);
     let originalUrl: string | null = null;
@@ -517,7 +561,10 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
               placeholder="未记录"
               value={form.expValue}
               onChange={(event) => {
-                setForm((current) => ({ ...current, expValue: event.target.value }));
+                setForm((current) => ({
+                  ...current,
+                  expValue: normalizeCountInput(event.target.value),
+                }));
                 markDirty();
               }}
             />
@@ -607,6 +654,16 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
           >
             重置当前经验
           </button>
+          {expResource && manualConsumptionAction(expResource) && (
+            <button
+              type="button"
+              className="button button-quiet"
+              aria-label="使用 经验值"
+              onClick={() => setConsumingResource(expResource)}
+            >
+              使用经验值
+            </button>
+          )}
           <span>
             预计升级时间使用已完成记录的经验每小时效率；每局获得经验仍写入历史统计，不会因重置当前经验而清零。
           </span>
@@ -652,10 +709,25 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
                 form={form}
                 setValue={setValue}
                 ledger={ledger}
+                onConsume={setConsumingResource}
               />
             ))}
           </div>
         )}
+        <div className="inventory-import-tools">
+          <div>
+            <strong>背包截图识别</strong>
+            <small>
+              本机离线匹配背包槽位：Q币三规格共用同一图标，按行优先映射单颗 → ×10 → ×100；1–2 个槽位时在确认区指定规格。
+            </small>
+          </div>
+          <BackpackImport
+            catalog={catalog}
+            allowedResourceIds={backpackAllowedIds}
+            onApply={applyBackpackItems}
+            triggerLabel="背包截图识别"
+          />
+        </div>
         <div className="inventory-save-bar">
           <div className="save-state">
             {dirty ? (
@@ -710,6 +782,14 @@ export function InventoryPage({ catalog }: { catalog: CatalogResponse }) {
           }}
         />
       )}
+      {consumingResource && inventory && (
+        <ConsumeDialog
+          resource={consumingResource}
+          inventory={inventory}
+          onClose={() => setConsumingResource(null)}
+          onConsumed={afterConsume}
+        />
+      )}
     </div>
   );
 }
@@ -720,12 +800,14 @@ function InventoryRow({
   form,
   setValue,
   ledger,
+  onConsume,
 }: {
   resource: ResourceView;
   category: string;
   form: InventoryForm;
   setValue: (key: string, value: string) => void;
   ledger: ResourceLedgerResponse | null;
+  onConsume: (resource: ResourceView) => void;
 }) {
   let qcoinTotal = 0;
   let qcoinHasAny = false;
@@ -743,6 +825,7 @@ function InventoryRow({
       }
     }
   }
+  const action = manualConsumptionAction(resource);
   return (
     <div className="inventory-row">
       <div className="inventory-row-main">
@@ -806,9 +889,208 @@ function InventoryRow({
           </label>
         )}
       </div>
+      {action && (
+        <button
+          type="button"
+          className="button button-quiet inventory-consume-button"
+          aria-label={`${action === 'lost' ? '丢失' : '使用'} ${resource.name}`}
+          onClick={() => onConsume(resource)}
+        >
+          {action === 'lost' ? '丢失' : '使用'}
+        </button>
+      )}
       </div>
       <InventoryLedger resource={resource} ledger={ledger} />
     </div>
+  );
+}
+
+function ConsumeDialog({
+  resource,
+  inventory,
+  onClose,
+  onConsumed,
+}: {
+  resource: ResourceView;
+  inventory: InventoryResponse;
+  onClose: () => void;
+  onConsumed: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const action = manualConsumptionAction(resource);
+  const [quantity, setQuantity] = useState('');
+  const [rewardResourceId, setRewardResourceId] = useState<string>(
+    BOSS_CHAOTIC_BOX_CHOICES[0]?.resourceId ?? '',
+  );
+  const [busy, setBusy] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  if (!action) return null;
+  const held =
+    inventory.entries.find(
+      (entry) =>
+        entry.resourceId === resource.id && entry.variantId === null,
+    )?.quantity ?? 0;
+  const label = action === 'lost' ? '丢失' : '使用';
+  const allotment = resource.id === 'allotment-card';
+  const chaoticBox = resource.id === BOSS_CHAOTIC_BOX_RESOURCE_ID;
+  const giantMass = resource.id === BOSS_GIANT_MASS_RESOURCE_ID;
+  const parsedQuantity = parseCountInput(quantity);
+  const goldPreview =
+    allotment && parsedQuantity !== null
+      ? parsedQuantity * ALLOTMENT_CARD_GOLD_PER_CARD
+      : null;
+  const qcoinRewardPreview =
+    giantMass && parsedQuantity !== null
+      ? parsedQuantity * BOSS_GIANT_MASS_QCOIN_VALUE
+      : null;
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setDialogError(null);
+    const parsed = parseCountInput(quantity);
+    if (parsed === null || parsed < 1) {
+      setDialogError(`${label}数量必须是大于 0 的整数。`);
+      return;
+    }
+    if (parsed > held) {
+      setDialogError(`不能${label}超过当前持有量 ${held.toLocaleString('zh-CN')}。`);
+      return;
+    }
+    if (chaoticBox && !rewardResourceId) {
+      setDialogError('请先从 7 项中手动选择 1 件作为本次开箱获得的物品。');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api<InventoryConsumptionDetail>('/api/inventory/consume', {
+        method: 'POST',
+        body: {
+          resourceId: resource.id,
+          quantity: parsed,
+          action,
+          ...(chaoticBox ? { rewardResourceId } : {}),
+        },
+      });
+      toast(
+        `${result.note}：${resource.name}${result.variantLabel ? ` · ${result.variantLabel}` : ''} × ${result.quantity.toLocaleString('zh-CN')}${result.goldGained ? `，金币 +${result.goldGained.toLocaleString('zh-CN')}` : ''}${
+          result.rewardResourceId && result.rewardQuantity !== null
+            ? `，获得 ${result.rewardResourceName ?? result.rewardResourceId} × ${result.rewardQuantity.toLocaleString('zh-CN')}`
+            : ''
+        }。`,
+      );
+      await onConsumed();
+    } catch (caught) {
+      setDialogError(errorMessage(caught));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open
+      title={`${label} ${resource.name}`}
+      eyebrow="MANUAL CONSUMPTION"
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            className="button button-quiet"
+            onClick={onClose}
+            disabled={busy}
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            form="inventory-consume-form"
+            className="button button-primary"
+            disabled={busy}
+          >
+            {busy ? '正在保存…' : `确认${label}`}
+          </button>
+        </>
+      }
+    >
+      <form
+        id="inventory-consume-form"
+        className="dialog-form"
+        onSubmit={(event) => void submit(event)}
+      >
+        <p className="modal-lead">
+          只减少当前持有量，不会冲减“历史累计总获取”。确认后会写入消耗详情：
+          {allotment ? '使用分配卡换取金币（同时记录金币兑换获取）' : action === 'lost' ? '手动丢失' : '手动使用'}。
+          {(chaoticBox || giantMass) && ' 开箱 / 使用得到的奖励会加入现有资源，并记录为奖励获取。'}
+        </p>
+        {allotment && (
+          <div className="inline-warning allotment-exchange-note">
+            每张分配卡自动增加 <strong>2,500,000 金币</strong>；多张按倍数累加。
+            {goldPreview !== null && (
+              <>
+                {' '}本次预计增加金币{' '}
+                <strong>{goldPreview.toLocaleString('zh-CN')}</strong>。
+              </>
+            )}
+          </div>
+        )}
+        {chaoticBox && (
+          <div className="inline-warning special-reward-note">
+            <p>
+              <strong>混沌漆黑饰品箱不是系统随机分配。</strong>
+              请按本次实际开出的物品手动自选 1 件；本次使用的每个箱子都使所选物品数量 +1。
+              {parsedQuantity !== null && parsedQuantity > 1 && ' 若各箱选择不同，请分批使用记录。'}
+            </p>
+            <label className="field-block">
+              <span className="field-label">本次开箱获得（7 选 1）</span>
+              <select
+                aria-label="混沌漆黑饰品箱自选奖励"
+                value={rewardResourceId}
+                onChange={(event) => setRewardResourceId(event.target.value)}
+              >
+                {BOSS_CHAOTIC_BOX_CHOICES.map((choice) => (
+                  <option key={choice.resourceId} value={choice.resourceId}>
+                    {choice.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+        {giantMass && (
+          <div className="inline-warning special-reward-note">
+            <p>
+              巨型奎纳水晶块：每个使用后获得 <strong>Quanah Crystal ×100</strong>，按 Q币 ×100 规格入账。
+              {qcoinRewardPreview !== null && (
+                <> 本次预计获得 <strong>{qcoinRewardPreview.toLocaleString('zh-CN')} Q币</strong>。</>
+              )}
+            </p>
+          </div>
+        )}
+        <label className="field-block">
+          <span className="field-label">
+            {label}数量{' '}
+            <small>
+              当前持有 {held.toLocaleString('zh-CN')}
+            </small>
+          </span>
+          <input
+            aria-label={`${label}数量`}
+            inputMode="numeric"
+            autoComplete="off"
+            autoFocus
+            placeholder="输入正整数"
+            value={quantity}
+            onChange={(event) => setQuantity(normalizeCountInput(event.target.value))}
+          />
+        </label>
+        {dialogError && (
+          <div className="inline-error" role="alert">
+            {dialogError}
+          </div>
+        )}
+      </form>
+    </Modal>
   );
 }
 
@@ -917,7 +1199,7 @@ function OcrDialog({
               inputMode="numeric"
               value={amount}
               placeholder="未识别"
-              onChange={(event) => setAmount(event.target.value)}
+              onChange={(event) => setAmount(normalizeCountInput(event.target.value))}
             />
           </label>
           <label className="field-block">

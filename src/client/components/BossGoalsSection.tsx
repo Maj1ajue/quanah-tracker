@@ -2,10 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BOSSES,
   BOSS_DROP_RESOURCE_IDS,
-  actualPresetRateBp,
   findBossDifficulty,
   isBossCommonDropResource,
-  presetDropRateBp,
   type BossDifficulty,
 } from '../../shared/boss.ts';
 import type { CatalogResponse, InventoryResponse, ResourceView } from '../../shared/types.ts';
@@ -26,20 +24,29 @@ import { Icon } from '../icons.tsx';
 import { ResourceSelect } from './ResourceSelect.tsx';
 import { ResourceIcon } from './ResourceIcon.tsx';
 import { useToast } from '../ui.tsx';
-import { formatDateTime, formatDropRate, parseCountInput } from '../utils.ts';
+import {
+  formatDateTime,
+  normalizeCountInput,
+  parseCountInput,
+} from '../utils.ts';
 
 function formatNumber(value: number | null, maximumFractionDigits = 2): string {
   if (value === null) return '—';
   return value.toLocaleString('zh-CN', { maximumFractionDigits });
 }
 
-function formatRate(rate: number | null): string {
-  if (rate === null) return '—';
-  return `${(rate * 100).toLocaleString('zh-CN', { maximumFractionDigits: 4 })}%`;
-}
-
 function historyValue(value: number | null): string {
   return value === null ? '自动' : `手动 ${value}`;
+}
+
+function allBossDifficultyOptions(resource: ResourceView): ResourceView[] {
+  return BOSSES.flatMap((boss) =>
+    boss.difficulties.map((item) => ({
+      ...resource,
+      id: `${boss.id}|${item.id}`,
+      name: `${boss.name} · ${item.name}`,
+    })),
+  );
 }
 
 export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
@@ -75,6 +82,7 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
   const [difficulty, setDifficulty] = useState<BossDifficulty>(
     initialAssociation?.difficulty ?? BOSSES[0]!.difficulties[0]!.id,
   );
+  const [manualAssociation, setManualAssociation] = useState(false);
   const [targetInput, setTargetInput] = useState('');
   const [ticketOverrideInput, setTicketOverrideInput] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -126,11 +134,6 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
     };
   }, [load]);
 
-  const activeLoadout =
-    catalog.loadouts.find(
-      (loadout) => loadout.slot === catalog.settings.activeLoadoutSlot,
-    ) ?? null;
-  const loadoutBonusBp = activeLoadout?.dropRateBp ?? null;
   const selectedBoss = BOSSES.find((boss) => boss.id === bossId) ?? BOSSES[0]!;
   const selectedDifficulty =
     selectedBoss.difficulties.find((item) => item.id === difficulty) ??
@@ -139,36 +142,42 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
   const ticketName =
     selectedDifficulty.ticketResourceId === 'gold-ticket' ? '金票' : '银票';
   const associations = bossGoalAssociations(resourceId);
-  const previewBaseRateBp = presetDropRateBp(
-    bossId,
-    difficulty,
-    resourceId,
-  );
-  const previewRateBp =
-    previewBaseRateBp === null
-      ? null
-      : actualPresetRateBp(previewBaseRateBp, loadoutBonusBp);
-  const associationOptions = useMemo<ResourceView[]>(() => {
+  const commonDrop = isBossCommonDropResource(resourceId);
+
+  const presetAssociationOptions = useMemo<ResourceView[]>(() => {
     const resource = resourceMap.get(resourceId);
     if (!resource) return [];
+    return associations.map((item) => ({
+      ...resource,
+      id: `${item.bossId}|${item.difficulty}`,
+      name: `${item.bossName} · ${item.difficultyName}（预设）`,
+    }));
+  }, [associations, resourceId, resourceMap]);
+
+  const allAssociationOptions = useMemo<ResourceView[]>(() => {
+    const resource = resourceMap.get(resourceId);
+    return resource ? allBossDifficultyOptions(resource) : [];
+  }, [resourceId, resourceMap]);
+
+  const mainAssociationOptions = useMemo<ResourceView[]>(() => {
+    if (commonDrop || associations.length === 0 || manualAssociation) {
+      return allAssociationOptions;
+    }
+    return presetAssociationOptions;
+  }, [
+    commonDrop,
+    associations.length,
+    manualAssociation,
+    allAssociationOptions,
+    presetAssociationOptions,
+  ]);
+
+  const manualAssociationOptions = useMemo<ResourceView[]>(() => {
     const presetKeys = new Set(
       associations.map((item) => `${item.bossId}|${item.difficulty}`),
     );
-    const all = BOSSES.flatMap((boss) =>
-      boss.difficulties.map((item) => ({
-        key: `${boss.id}|${item.id}`,
-        label: `${boss.name} · ${item.name}`,
-        preset: presetKeys.has(`${boss.id}|${item.id}`),
-      })),
-    );
-    return [...all]
-      .sort((a, b) => Number(b.preset) - Number(a.preset))
-      .map((item) => ({
-        ...resource,
-        id: item.key,
-        name: `${item.label}${item.preset ? '（预设）' : ''}`,
-      }));
-  }, [resourceId, resourceMap, associations]);
+    return allAssociationOptions.filter((item) => !presetKeys.has(item.id));
+  }, [allAssociationOptions, associations]);
 
   const progresses = useMemo(
     () =>
@@ -179,7 +188,6 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
             resource: resourceMap.get(goal.resourceId) ?? null,
             inventory,
             bossStats,
-            loadoutDropRateBp: loadoutBonusBp,
           }),
         )
         .sort(
@@ -187,7 +195,7 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
             Number(a.goal.completed) - Number(b.goal.completed) ||
             a.goal.createdAt.localeCompare(b.goal.createdAt),
         ),
-    [goals, resourceMap, hidden, inventory, bossStats, loadoutBonusBp],
+    [goals, resourceMap, hidden, inventory, bossStats],
   );
 
   useEffect(() => {
@@ -207,11 +215,17 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
     writeBossGoals(next);
   }, [progresses, goals, inventory]);
 
+  function applyAssociation(boss: string, diff: BossDifficulty) {
+    setBossId(boss);
+    setDifficulty(diff);
+  }
+
   function resetForm() {
     setEditingId(null);
     setTargetInput('');
     setTicketOverrideInput('');
     setFormError(null);
+    setManualAssociation(false);
     setResourceId(initialResourceId);
     setBossId(initialAssociation?.bossId ?? BOSSES[0]!.id);
     setDifficulty(initialAssociation?.difficulty ?? BOSSES[0]!.difficulties[0]!.id);
@@ -219,10 +233,18 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
 
   function changeResource(nextId: string) {
     setResourceId(nextId);
+    setManualAssociation(false);
     const first = bossGoalAssociations(nextId)[0];
     if (first) {
       setBossId(first.bossId);
       setDifficulty(first.difficulty);
+    } else if (isBossCommonDropResource(nextId)) {
+      setBossId(BOSSES[0]!.id);
+      setDifficulty(BOSSES[0]!.difficulties[0]!.id);
+    } else {
+      // 没有预设关联的物品：给出明确提示，并让玩家从手动入口指定。
+      setBossId(BOSSES[0]!.id);
+      setDifficulty(BOSSES[0]!.difficulties[0]!.id);
     }
     setTicketOverrideInput('');
   }
@@ -322,6 +344,13 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
     setResourceId(goal.resourceId);
     setBossId(goal.bossId);
     setDifficulty(goal.difficulty);
+    setManualAssociation(
+      bossGoalAssociations(goal.resourceId).length > 0 &&
+        !bossGoalAssociations(goal.resourceId).some(
+          (item) =>
+            item.bossId === goal.bossId && item.difficulty === goal.difficulty,
+        ),
+    );
     setTargetInput(String(goal.targetQuantity));
     setTicketOverrideInput(
       goal.ticketPerClearOverride === null
@@ -342,6 +371,8 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
     toast('BOSS 获取目标已删除。');
   }
 
+  const currentSelection = `${bossId}|${difficulty}`;
+
   return (
     <section className="boss-goals-section">
       <div className="section-heading">
@@ -355,8 +386,9 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
       </div>
       <form className="card boss-goal-form-card" onSubmit={submitGoal}>
         <p className="boss-goal-form-lead">
-          选择 BOSS 掉落物、关联 BOSS 与难度、填写目标数量。当前已有数量只读来自「现有资源」；
-          默认每次门票消耗取 BOSS 规则，可手动修正并保留修改记录。理论估算只作为参考，已确认记录足够时会优先展示历史实际效率。
+          选择 BOSS 掉落物与关联 BOSS+难度，填写目标数量。当前已有数量只读来自「现有资源」；
+          默认每次门票消耗取 BOSS 规则，可手动修正并保留修改记录。
+          预计还需通关次数只按已确认记录的实际掉落 ÷ 通过次数估算。
         </p>
         <div className="boss-goal-form-grid">
           <div className="field-block">
@@ -369,21 +401,76 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
             />
           </div>
           <div className="field-block boss-goal-association-field">
-            <span className="field-label">关联 BOSS + 难度</span>
+            <span className="field-label">
+              关联 BOSS + 难度
+              {commonDrop
+                ? '（通用掉落：全部适用）'
+                : associations.length > 0
+                  ? '（默认只看预设关联）'
+                  : '（无预设关联，请手动指定）'}
+            </span>
             <ResourceSelect
-              resources={associationOptions}
-              value={`${bossId}|${difficulty}`}
+              resources={mainAssociationOptions}
+              value={
+                mainAssociationOptions.some((item) => item.id === currentSelection)
+                  ? currentSelection
+                  : ''
+              }
               onChange={(value) => {
                 const [nextBossId, nextDifficulty] = value.split('|');
-                if (nextBossId && nextDifficulty && findBossDifficulty(nextBossId, nextDifficulty)) {
-                  setBossId(nextBossId);
-                  setDifficulty(nextDifficulty as BossDifficulty);
+                if (
+                  nextBossId &&
+                  nextDifficulty &&
+                  findBossDifficulty(nextBossId, nextDifficulty)
+                ) {
+                  applyAssociation(nextBossId, nextDifficulty as BossDifficulty);
                 }
               }}
               ariaLabel="BOSS获取目标关联"
               showIcon={false}
             />
           </div>
+          {associations.length > 0 && !commonDrop && (
+            <div className="field-block boss-goal-manual-association">
+              <label className="forge-check">
+                <input
+                  type="checkbox"
+                  checked={manualAssociation}
+                  onChange={(event) => setManualAssociation(event.target.checked)}
+                />
+                <span>手动指定其他 BOSS + 难度</span>
+              </label>
+              {manualAssociation && (
+                <select
+                  aria-label="手动指定其他BOSS难度"
+                  value={
+                    manualAssociationOptions.some(
+                      (item) => item.id === currentSelection,
+                    )
+                      ? currentSelection
+                      : ''
+                  }
+                  onChange={(event) => {
+                    const [nextBossId, nextDifficulty] = event.target.value.split('|');
+                    if (
+                      nextBossId &&
+                      nextDifficulty &&
+                      findBossDifficulty(nextBossId, nextDifficulty)
+                    ) {
+                      applyAssociation(nextBossId, nextDifficulty as BossDifficulty);
+                    }
+                  }}
+                >
+                  <option value="">选择其他 BOSS + 难度</option>
+                  {manualAssociationOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
           <label className="field-block">
             <span className="field-label">目标数量</span>
             <input
@@ -391,7 +478,7 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
               inputMode="numeric"
               placeholder="例如 1 或 3"
               value={targetInput}
-              onChange={(event) => setTargetInput(event.target.value)}
+              onChange={(event) => setTargetInput(normalizeCountInput(event.target.value))}
             />
           </label>
           <label className="field-block">
@@ -403,29 +490,24 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
               inputMode="numeric"
               placeholder={`自动 ${presetTickets}`}
               value={ticketOverrideInput}
-              onChange={(event) => setTicketOverrideInput(event.target.value)}
+              onChange={(event) =>
+                setTicketOverrideInput(normalizeCountInput(event.target.value))
+              }
             />
           </label>
         </div>
         <div className="boss-goal-association-note">
-          {isBossCommonDropResource(resourceId) ? (
-            <>该物品为全 BOSS 通用掉落，默认可在任意 BOSS 与难度中带出；请选择用于估算的 BOSS 与难度。未明确掉率时显示未知/待补充，可用已确认记录做历史估算。</>
+          {commonDrop ? (
+            <>该物品为全 BOSS 通用掉落，以下显示全部适用 BOSS 与难度；请选择用于统计与估算的 BOSS 与难度。</>
           ) : associations.length > 0 ? (
-            <>预设关联：{associations.map((item) => `${item.bossName}·${item.difficultyName}`).join('、')}。默认已选择第一个，也可以手动指定其他 BOSS 与难度。</>
-          ) : (
-            <>该物品没有预设关联，请手动指定 BOSS 与难度；未知掉率仍可记录实际通过次数和门票。</>
-          )}
-          {' '}当前激活装备方案 {activeLoadout?.name ?? '—'} 的掉率加成：{formatDropRate(loadoutBonusBp)}。
-        </div>
-        <div className="boss-goal-formula-preview">
-          {previewBaseRateBp === null ? (
-            <>所选物品在 {selectedBoss.name} · {selectedDifficulty.name} 的掉率未知/待补充，暂无法理论估算；仍可记录实际通过次数。</>
-          ) : (
             <>
-              实时折算：基础掉率 {formatDropRate(previewBaseRateBp)} × (1 + {formatDropRate(loadoutBonusBp ?? 0)}/100)
-              {' = '}实际掉率 {formatDropRate(previewRateBp)}；默认每次通关 {presetTickets} {ticketName}。
+              预设关联：{associations.map((item) => `${item.bossName}·${item.difficultyName}`).join('、')}。
+              默认已选中第一个；需要其他 BOSS 时请勾选“手动指定其他 BOSS + 难度”，不会把无关 BOSS 混入默认列表。
             </>
+          ) : (
+            <>该物品没有预设 BOSS 关联，请从上方下拉手动指定 BOSS 与难度；仍可记录实际掉落和通过次数。</>
           )}
+          {' '}当前选择：{selectedBoss.name} · {selectedDifficulty.name}，默认每次通关 {presetTickets} {ticketName}。
         </div>
         {formError && <div className="inline-error" role="alert">{formError}</div>}
         <div className="boss-goal-form-actions">
@@ -450,14 +532,7 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
           {progresses.map((progress) => {
             const { goal, resource } = progress;
             const boss = BOSSES.find((item) => item.id === goal.bossId);
-            const baseRate = progress.baseRateBp;
-            const bonusRateText =
-              progress.loadoutDropRateBp === null
-                ? '0%'
-                : formatDropRate(progress.loadoutDropRateBp);
-            const calculatedRateText = formatDropRate(progress.calculatedRateBp);
-            const ticketNameForGoal =
-              progress.ticketResourceName ?? '门票';
+            const ticketNameForGoal = progress.ticketResourceName ?? '门票';
             const costText =
               progress.ticketsPerClear === null
                 ? '每次门票未知'
@@ -520,46 +595,39 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
                 </div>
                 <div className="boss-goal-actual">
                   <strong>实际统计：</strong>
-                  {progress.recordedDropClears === 0
-                    ? '样本不足，暂无实际掉率'
-                    : `已记录 ${progress.recordedDropClears} 次 · 至少1件 ${formatRate(progress.actualAtLeastOneRate)} · 平均每局 ${formatNumber(progress.actualExpectedQuantity, 4)} 件`}
-                  {' · '}当前方案掉率加成 {formatDropRate(progress.loadoutDropRateBp)}
+                  {progress.actualClears === 0
+                    ? '通过 0 次 · 消耗 0 银票/金票'
+                    : `已确认通过 ${progress.actualClears} 次 · 消耗金票 ${progress.actualGoldTickets} / 银票 ${progress.actualSilverTickets} · 该物品实际掉落 ${formatNumber(progress.actualDropQuantity, 0)} 件 · 单次平均实际掉落 ${formatNumber(progress.avgDropPerClear, 4)} 件/次`}
                 </div>
                 <div className="boss-goal-estimate">
                   <div>
-                    <strong>理论估算：</strong>
-                    {progress.baseRateBp === null
-                      ? '掉率未知/待补充，暂无法理论估算'
-                      : progress.status === 'achieved'
-                        ? '已达成目标，停止估算'
-                        : <>
-                            基础掉率 {formatDropRate(baseRate)} × (1 + {bonusRateText}/100) = 实际掉率 {calculatedRateText}；
-                            预计通关 {formatNumber(progress.theoryClears, 2)} 次；
-                            预计门票 {formatNumber(progress.theoryTickets, 2)} {ticketNameForGoal}。
-                          </>}
-                  </div>
-                  {progress.status !== 'achieved' && (
-                    <div>
-                      <strong>
-                        {progress.estimateSource === 'history'
-                          ? '历史实际估算（优先）：'
-                          : '动态估算：'}
-                      </strong>
+                    <strong>
                       {progress.estimateSource === 'history'
-                        ? <>剩余 {progress.remaining} ÷ 历史至少1件 {formatRate(progress.actualAtLeastOneRate)} = {formatNumber(progress.historyAtLeastClears, 2)} 次、{formatNumber(progress.historyAtLeastClears === null ? null : progress.historyAtLeastClears * (progress.ticketsPerClear ?? 0), 2)} {ticketNameForGoal}；
-                            按历史平均每局产出另算 {formatNumber(progress.historyExpectedClears, 2)} 次。
-                          </>
-                        : progress.estimateSource === 'theory'
-                          ? `无已确认掉落样本；当前仅采用理论估算，预计通关 ${formatNumber(progress.estimatedClears, 2)} 次、预计门票 ${formatNumber(progress.estimatedTickets, 2)} ${ticketNameForGoal}。`
-                          : progress.estimateSource === 'unknown'
-                            ? '掉率未知/待补充，暂无法估算。实际通过次数仍会继续累计。'
-                            : progress.estimateSource === 'zero-rate'
-                              ? '掉率或历史实际为 0%，暂无法估算。'
-                              : '已达成目标，停止估算。'}
+                        ? '历史实际估算：'
+                        : progress.estimateSource === 'achieved'
+                          ? '目标状态：'
+                          : '历史实际估算：'}
+                    </strong>
+                    {progress.estimateSource === 'achieved'
+                      ? '已达成目标，停止估算'
+                      : progress.estimateSource === 'history'
+                        ? <>剩余 {progress.remaining} ÷ 历史单次平均实际掉落 {formatNumber(progress.avgDropPerClear, 4)} = 预计还需 {formatNumber(progress.estimatedClears, 2)} 次；预计门票 {formatNumber(progress.estimatedTickets, 2)} {ticketNameForGoal}。</>
+                        : '样本不足，暂无法估算'}
+                    {progress.estimateSource === 'zero-drop' && (
+                      <div className="boss-goal-sample-warning">
+                        历史单次平均实际掉落为 0，暂无可用样本。
+                      </div>
+                    )}
+                  </div>
+                  {progress.estimateSource === 'insufficient' && progress.actualClears === 0 && (
+                    <div className="boss-goal-sample-warning">
+                      还没有该 BOSS+难度的已确认记录；确认结算后才会进入实际统计与估算。
                     </div>
                   )}
-                  {progress.status === 'insufficient_samples' && progress.baseRateBp !== null && (
-                    <div className="boss-goal-sample-warning">样本不足，暂无法用历史实际掉率估算；上方理论仅供参考。</div>
+                  {progress.estimateSource === 'insufficient' && progress.actualClears > 0 && (
+                    <div className="boss-goal-sample-warning">
+                      历史平均掉落为 0，样本不足，暂无法估算预计通关次数。
+                    </div>
                   )}
                 </div>
                 <div className="boss-goal-actions">
@@ -577,6 +645,7 @@ export function BossGoalsSection({ catalog }: { catalog: CatalogResponse }) {
       )}
       <p className="goal-footnote">
         BOSS 获取目标只统计该关联 BOSS+难度下已确认的记录；待确认、已放弃和未确认不计。
+        单次平均实际掉落 = 实际掉落总数 ÷ 实际通过次数；没有样本或平均为 0 时显示“样本不足，暂无法估算”。
         目标达成后会标记“已达成”并停止估算。门票修正记录保存在本机浏览器，目标与现有资源、BOSS 统计自动联动。
       </p>
     </section>

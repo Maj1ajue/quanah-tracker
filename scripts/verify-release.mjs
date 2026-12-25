@@ -187,12 +187,12 @@ try {
   const initialSessions = await getJson(`${base}/api/sessions`);
   const initialInventory = await getJson(`${base}/api/inventory`);
   const initialLedger = await getJson(`${base}/api/inventory/ledger`);
-  check(initialCatalog.resources.length === 35, '初始资源目录数量不是 35');
-  check(initialEquipment.equipment.length === 107, '初始装备池不是 107 件');
+  check(initialCatalog.resources.length === 38, '初始资源目录数量不是 38');
+  check(initialEquipment.equipment.length === 103, '初始装备池不是 103 件');
   check(initialSessions.sessions.length === 0, '新数据目录不是空记录');
   check(initialInventory.entries.length === 0, '新数据目录不是空库存');
-  check(initialLedger.entries.length === 35, '初始资源台账未覆盖全部资源');
-  log('空数据初始化：35 资源、107 装备、空记录、空库存、35 条只读台账');
+  check(initialLedger.entries.length === 38, '初始资源台账未覆盖全部资源');
+  log('空数据初始化：38 资源、103 装备、空记录、空库存、38 条只读台账');
 
   const hunt = await writeJson(base, '/api/sessions', 'POST', {
     activity: 'hunt', sceneId: 'stage-1-1', modeId: 'mode-solo',
@@ -233,7 +233,7 @@ try {
     bossId: 'will', difficulty: 'hard', clears: 2, ticketsUsed: 3,
     note: '发布包验收', entries: [
       { resourceId: 'twilight-mark', quantity: 2, dropClears: 1 },
-      { resourceId: 'prismatic-jewel-gem', quantity: 7, dropClears: 2 },
+      { resourceId: 'commander-earring', quantity: 7, dropClears: 2 },
     ],
   });
   await writeJson(base, `/api/boss/${boss.id}/finalize`, 'POST');

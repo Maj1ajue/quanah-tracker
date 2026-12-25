@@ -90,8 +90,16 @@ export function percent(part: number, total: number): number {
   return Math.max(0, Math.min(100, (part / total) * 100));
 }
 
+/**
+ * 整数数量输入只保留数字。从游戏复制的大数字常把英文逗号或点号用作千分位；
+ * 对整数栏位这两种符号都不代表小数，统一去掉后再校验。
+ */
+export function normalizeCountInput(value: string): string {
+  return value.replace(/[.,\s，]/g, '').replace(/\D/g, '');
+}
+
 export function parseCountInput(value: string): number | null {
-  const normalized = value.replace(/[,\s，]/g, '');
+  const normalized = normalizeCountInput(value);
   if (!/^\d+$/.test(normalized)) return null;
   const number = Number(normalized);
   return Number.isSafeInteger(number) ? number : null;

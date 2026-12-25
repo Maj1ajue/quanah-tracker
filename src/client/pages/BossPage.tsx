@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BOSSES,
+  BOSS_CHAOTIC_BOX_CHOICES,
+  BOSS_CHAOTIC_BOX_RESOURCE_ID,
   BOSS_DIFFICULTY_LABELS,
   BOSS_DROP_RESOURCE_IDS,
-  actualPresetRateBp,
+  BOSS_DROP_NOTES,
+  BOSS_GIANT_MASS_RESOURCE_ID,
+  BOSS_QCOIN_VARIANT_ID,
   bossDefaultDrops,
   findBoss,
-  presetDropRateBp,
+  type BossChaoticBoxChoice,
   type BossDifficulty,
   type BossDropLineInput,
-  type BossRateMode,
   type BossRecordView,
   type BossStatsBucket,
   type BossStatsResponse,
@@ -25,28 +28,21 @@ import {
   useToast,
 } from '../ui.tsx';
 import {
-  formatDropRate,
   localDayAfterIso,
   localDayStartIso,
+  normalizeCountInput,
+  parseCountInput,
 } from '../utils.ts';
 
 interface BossFilters {
   bossId: string;
   difficulty: '' | BossDifficulty;
-  rateMode: BossRateMode;
   from: string;
   to: string;
 }
 
 interface DropDraft {
   quantity: string;
-  dropClears: string;
-  manualBaseRate: string;
-}
-
-function formatRate(rate: number | null): string {
-  if (rate === null) return '—';
-  return `${(rate * 100).toLocaleString('zh-CN', { maximumFractionDigits: 4 })}%`;
 }
 
 function formatNumber(value: number | null, digits = 2): string {
@@ -54,29 +50,77 @@ function formatNumber(value: number | null, digits = 2): string {
   return value.toLocaleString('zh-CN', { maximumFractionDigits: digits });
 }
 
-function parseBaseRate(raw: string): number | null | 'invalid' {
-  const text = raw.trim();
-  if (text === '') return null;
-  if (!/^\d+(\.\d{1,2})?$/.test(text)) return 'invalid';
-  const value = Number(text);
-  if (!Number.isFinite(value) || value < 0 || value > 100) return 'invalid';
-  return Math.round(value * 100);
+/** 可按住连续调整的 ±1 按钮；键盘激活仍按单击处理。 */
+function StepButton({
+  label,
+  onStep,
+}: {
+  label: string;
+  onStep: () => void;
+}) {
+  const timers = useRef<{ hold: number | null; repeat: number | null }>({
+    hold: null,
+    repeat: null,
+  });
+  const stop = useCallback(() => {
+    if (timers.current.hold !== null) {
+      window.clearTimeout(timers.current.hold);
+      timers.current.hold = null;
+    }
+    if (timers.current.repeat !== null) {
+      window.clearInterval(timers.current.repeat);
+      timers.current.repeat = null;
+    }
+  }, []);
+  useEffect(() => stop, [stop]);
+
+  function begin(event: React.PointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0) return;
+    stop();
+    onStep();
+    timers.current.hold = window.setTimeout(() => {
+      timers.current.hold = null;
+      timers.current.repeat = window.setInterval(onStep, 85);
+    }, 420);
+  }
+
+  return (
+    <button
+      type="button"
+      className="boss-step-button"
+      aria-label={label}
+      title={`${label}（可长按连续调整）`}
+      onPointerDown={begin}
+      onPointerUp={stop}
+      onPointerCancel={stop}
+      onPointerLeave={stop}
+      onBlur={stop}
+      onClick={(event) => {
+        if (event.detail === 0) onStep();
+      }}
+    >
+      {label.includes('减') ? '−' : '+'}
+    </button>
+  );
 }
 
 function buildBossQuery(filters: BossFilters): string {
   const query = new URLSearchParams();
   if (filters.bossId) query.set('bossId', filters.bossId);
   if (filters.difficulty) query.set('difficulty', filters.difficulty);
-  query.set('rateMode', filters.rateMode);
   if (filters.from) query.set('from', localDayStartIso(filters.from));
   if (filters.to) query.set('to', localDayAfterIso(filters.to));
   return query.toString();
 }
 
-function defaultDropDrafts(bossId: string, difficulty: string): Record<string, DropDraft> {
+function defaultPoolIds(bossId: string, difficulty: string): string[] {
+  return bossDefaultDrops(bossId, difficulty).map((drop) => drop.resourceId);
+}
+
+function draftPool(ids: string[], quantities: Record<string, number> = {}): Record<string, DropDraft> {
   const next: Record<string, DropDraft> = {};
-  for (const drop of bossDefaultDrops(bossId, difficulty)) {
-    next[drop.resourceId] = { quantity: '', dropClears: '', manualBaseRate: '' };
+  for (const id of ids) {
+    next[id] = { quantity: quantities[id] === undefined ? '' : String(quantities[id]) };
   }
   return next;
 }
@@ -98,15 +142,19 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
     loadoutSlot: String(catalog.settings.activeLoadoutSlot),
     note: '',
   });
-  const [drops, setDrops] = useState<Record<string, DropDraft>>({});
-  const [extraDropIds, setExtraDropIds] = useState<string[]>([]);
+  const [drops, setDrops] = useState<Record<string, DropDraft>>(() =>
+    draftPool(defaultPoolIds(BOSSES[0]!.id, BOSSES[0]!.difficulties[0]!.id)),
+  );
+  const [poolIds, setPoolIds] = useState<string[]>(() =>
+    defaultPoolIds(BOSSES[0]!.id, BOSSES[0]!.difficulties[0]!.id),
+  );
+  const [boxChoices, setBoxChoices] = useState<Record<string, number>>({});
   const [manualDropId, setManualDropId] = useState('');
+  const [dismantleInput, setDismantleInput] = useState('');
   const [editingBossId, setEditingBossId] = useState<string | null>(null);
-  const skipDropSyncRef = useRef(false);
   const [filters, setFilters] = useState<BossFilters>({
     bossId: '',
     difficulty: '',
-    rateMode: 'at_least_one',
     from: '',
     to: '',
   });
@@ -124,7 +172,6 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
   const selectedDifficulty =
     selectedBoss.difficulties.find((item) => item.id === form.difficulty) ??
     selectedBoss.difficulties[0]!;
-  const presetDrops = bossDefaultDrops(form.bossId, selectedDifficulty.id);
   const filterDifficultyOptions =
     filters.bossId
       ? (findBoss(filters.bossId)?.difficulties.map((item) => ({
@@ -136,35 +183,16 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
           label,
         }));
   const visibleDropIds = useMemo(
-    () =>
-      [...new Set<string>([...presetDrops.map((drop) => drop.resourceId), ...extraDropIds])]
-        .filter((id) => !hidden.has(id) && resourceById.has(id)),
-    [presetDrops, extraDropIds, hidden, resourceById],
+    () => poolIds.filter((id) => !hidden.has(id) && resourceById.has(id)),
+    [poolIds, hidden, resourceById],
   );
   const manualDropCandidates = useMemo(
     () =>
       BOSS_DROP_RESOURCE_IDS.filter(
-        (id) => !visibleDropIds.includes(id) && !hidden.has(id) && resourceById.has(id),
+        (id) => !poolIds.includes(id) && !hidden.has(id) && resourceById.has(id),
       ),
-    [visibleDropIds, hidden, resourceById],
+    [poolIds, hidden, resourceById],
   );
-  const selectedLoadout =
-    catalog.loadouts.find((item) => String(item.slot) === form.loadoutSlot) ??
-    catalog.loadouts[0] ??
-    null;
-  const dropBonusBp = selectedLoadout?.dropRateBp ?? null;
-
-  useEffect(() => {
-    if (skipDropSyncRef.current) {
-      skipDropSyncRef.current = false;
-      return;
-    }
-    setDrops(defaultDropDrafts(form.bossId, form.difficulty));
-    setExtraDropIds([]);
-    setManualDropId('');
-    // 仅在切换 BOSS 或难度时重置掉落草稿。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [form.bossId, form.difficulty]);
 
   const loadRecords = useCallback(async () => {
     const data = await api<{ records: BossRecordView[] }>('/api/boss');
@@ -196,34 +224,63 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
     return clears * selectedDifficulty.ticketsPerClear;
   }, [form.clears, selectedDifficulty.ticketsPerClear]);
 
+  function resetPoolFor(bossId: string, difficulty: string) {
+    const ids = defaultPoolIds(bossId, difficulty);
+    setPoolIds(ids);
+    setDrops(draftPool(ids));
+    setBoxChoices({});
+    setManualDropId('');
+    setDismantleInput('');
+  }
+
   function changeBoss(bossId: string) {
     const boss = findBoss(bossId) ?? BOSSES[0]!;
+    const nextDifficulty = boss.difficulties[0]!.id;
     setForm((current) => ({
       ...current,
       bossId: boss.id,
-      difficulty: boss.difficulties[0]!.id,
+      difficulty: nextDifficulty,
     }));
+    resetPoolFor(boss.id, nextDifficulty);
+  }
+
+  function changeDifficulty(difficulty: BossDifficulty) {
+    setForm((current) => ({ ...current, difficulty }));
+    resetPoolFor(form.bossId, difficulty);
+  }
+
+  function adjustClears(delta: number) {
+    setForm((current) => {
+      const parsed = Number(current.clears);
+      const base = Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+      return {
+        ...current,
+        clears: String(Math.min(100_000, Math.max(0, base + delta))),
+      };
+    });
   }
 
   function beginRecordEdit(record: BossRecordView) {
-    if (record.loot.some((line) => hidden.has(line.resourceId) || !resourceById.has(line.resourceId))) {
+    if (
+      record.loot.some(
+        (line) => hidden.has(line.resourceId) || !resourceById.has(line.resourceId),
+      ) ||
+      (record.dismantleTotalSingleQcoin !== null &&
+        (hidden.has('qcoin') || !resourceById.has('qcoin')))
+    ) {
       setError('这条记录包含已隐藏或已下线的掉落物；请先到设置页显示对应物品，再修正记录。');
       return;
     }
-    const defaultIds = new Set(
-      bossDefaultDrops(record.bossId, record.difficulty).map((drop) => drop.resourceId),
-    );
-    const recordDrops: Record<string, DropDraft> = {};
+    const quantities: Record<string, number> = {};
     for (const line of record.loot) {
-      recordDrops[line.resourceId] = {
-        quantity: String(line.quantity),
-        dropClears: line.dropClears === null ? '' : String(line.dropClears),
-        manualBaseRate:
-          line.manualBaseRateBp === null ? '' : String(line.manualBaseRateBp / 100),
-      };
+      quantities[line.resourceId] = line.quantity;
     }
-    skipDropSyncRef.current =
-      record.bossId !== form.bossId || record.difficulty !== form.difficulty;
+    const nextPool = record.dropPool.filter((id) => resourceById.has(id));
+    for (const line of record.loot) {
+      if (resourceById.has(line.resourceId) && !nextPool.includes(line.resourceId)) {
+        nextPool.push(line.resourceId);
+      }
+    }
     setEditingBossId(record.id);
     setForm({
       bossId: record.bossId,
@@ -237,11 +294,17 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
         : String(catalog.settings.activeLoadoutSlot),
       note: record.note,
     });
-    setDrops(recordDrops);
-    setExtraDropIds(
-      record.loot
-        .map((line) => line.resourceId)
-        .filter((resourceId) => !defaultIds.has(resourceId)),
+    setPoolIds(nextPool);
+    setDrops(draftPool(nextPool, quantities));
+    setBoxChoices(
+      Object.fromEntries(
+        record.chaoticBoxChoices.map((choice) => [choice.resourceId, choice.quantity]),
+      ),
+    );
+    setDismantleInput(
+      record.dismantleTotalSingleQcoin === null
+        ? ''
+        : String(record.dismantleTotalSingleQcoin),
     );
     setManualDropId('');
     setError(null);
@@ -257,34 +320,54 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
       actualSeconds: '',
       note: '',
     }));
-    setDrops(defaultDropDrafts(form.bossId, selectedDifficulty.id));
-    setExtraDropIds([]);
-    setManualDropId('');
+    resetPoolFor(form.bossId, selectedDifficulty.id);
     setError(null);
   }
 
-  function setDrop(id: string, patch: Partial<DropDraft>) {
+  function setDropQuantity(id: string, value: string) {
     setDrops((current) => ({
       ...current,
-      [id]: {
-        ...(current[id] ?? {
-          quantity: '',
-          dropClears: '',
-          manualBaseRate: '',
-        }),
-        ...patch,
-      },
+      [id]: { quantity: value.replace(/\D/g, '') },
     }));
+    if (
+      id === BOSS_CHAOTIC_BOX_RESOURCE_ID &&
+      (value.trim() === '' || value === '0')
+    ) {
+      setBoxChoices({});
+    }
   }
 
   function addManualDrop() {
-    if (!manualDropId || visibleDropIds.includes(manualDropId)) return;
-    setExtraDropIds((current) => [...current, manualDropId]);
+    if (!manualDropId || poolIds.includes(manualDropId)) return;
+    setPoolIds((current) => [...current, manualDropId]);
     setDrops((current) => ({
       ...current,
-      [manualDropId]: { quantity: '', dropClears: '', manualBaseRate: '' },
+      [manualDropId]: { quantity: '' },
     }));
     setManualDropId('');
+  }
+
+  function removeDropFromPool(id: string) {
+    setPoolIds((current) => current.filter((item) => item !== id));
+    setDrops((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    if (id === BOSS_CHAOTIC_BOX_RESOURCE_ID) setBoxChoices({});
+  }
+
+  function adjustBoxChoice(resourceId: string, delta: number) {
+    const boxQuantity = Number(drops[BOSS_CHAOTIC_BOX_RESOURCE_ID]?.quantity || 0);
+    const allocated = BOSS_CHAOTIC_BOX_CHOICES.reduce(
+      (sum, choice) => sum + (boxChoices[choice.resourceId] ?? 0),
+      0,
+    );
+    setBoxChoices((current) => {
+      const value = (current[resourceId] ?? 0) + delta;
+      if (value < 0 || (delta > 0 && allocated >= boxQuantity)) return current;
+      return { ...current, [resourceId]: value };
+    });
   }
 
   async function createRecord(event: React.FormEvent<HTMLFormElement>) {
@@ -299,34 +382,60 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
     for (const id of visibleDropIds) {
       const draft = drops[id] ?? {
         quantity: '',
-        dropClears: '',
-        manualBaseRate: '',
       };
       if (draft.quantity.trim() === '') continue;
-      const quantity = Number(draft.quantity);
-      if (!Number.isInteger(quantity) || quantity < 0) {
+      const quantity = parseCountInput(draft.quantity);
+      if (quantity === null) {
         setError('BOSS 掉落数量必须是非负整数。');
         return;
       }
-      const manualBaseRateBp = parseBaseRate(draft.manualBaseRate);
-      if (manualBaseRateBp === 'invalid') {
-        setError('手动基础掉率必须在 0%–100% 之间，最多两位小数。');
-        return;
-      }
-      let dropClears: number | null = null;
-      if (clears > 1 && draft.dropClears.trim() !== '') {
-        dropClears = Number(draft.dropClears);
-        if (!Number.isInteger(dropClears) || dropClears < 0 || dropClears > clears) {
-          setError('有掉落通关次数必须是 0 到通过次数之间的整数。');
-          return;
-        }
-      }
+      const isQcoinRow = id === 'qcoin';
       entries.push({
         resourceId: id,
+        variantId: isQcoinRow ? BOSS_QCOIN_VARIANT_ID : null,
         quantity,
-        dropClears,
-        manualBaseRateBp,
       });
+    }
+    const chaoticBoxQuantity =
+      entries.find((entry) => entry.resourceId === BOSS_CHAOTIC_BOX_RESOURCE_ID)
+        ?.quantity ?? 0;
+    const chaoticBoxChoices: BossChaoticBoxChoice[] = BOSS_CHAOTIC_BOX_CHOICES
+      .map((choice) => ({
+        resourceId: choice.resourceId,
+        quantity: boxChoices[choice.resourceId] ?? 0,
+      }))
+      .filter((choice) => choice.quantity > 0);
+    const allocatedBoxes = chaoticBoxChoices.reduce(
+      (sum, choice) => sum + choice.quantity,
+      0,
+    );
+    if (allocatedBoxes !== chaoticBoxQuantity) {
+      setError(
+        chaoticBoxQuantity === 0
+          ? '已填写混沌漆黑饰品箱的自选结果，请同时填写箱数。'
+          : `已记录 ${chaoticBoxQuantity} 个混沌漆黑饰品箱，请手动完成 ${chaoticBoxQuantity} 次自选（当前 ${allocatedBoxes} 次）。`,
+      );
+      return;
+    }
+    let dismantleTotal: number | null = null;
+    if (!hidden.has('qcoin') && dismantleInput.trim() !== '') {
+      dismantleTotal = parseCountInput(dismantleInput);
+      if (dismantleTotal === null) {
+        setError('分解后单颗 Q币总数必须是非负整数。');
+        return;
+      }
+      const directSingle = entries
+        .filter(
+          (entry) =>
+            entry.resourceId === 'qcoin' && entry.variantId === 'qcoin-1',
+        )
+        .reduce((sum, entry) => sum + entry.quantity, 0);
+      if (dismantleTotal < directSingle) {
+        setError(
+          `分解后单颗 Q币总数不能小于本局掉落的单颗 Q币数量（${directSingle}）。`,
+        );
+        return;
+      }
     }
     setBusy(true);
     try {
@@ -341,6 +450,9 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
         loadoutSlot: Number(form.loadoutSlot),
         note: form.note,
         entries,
+        dropPool: poolIds,
+        chaoticBoxChoices,
+        dismantleTotalSingleQcoin: dismantleTotal,
       };
       if (editingBossId) {
         const updated = await api<BossRecordView>(`/api/boss/${editingBossId}`, {
@@ -350,7 +462,13 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
         setRecords((current) =>
           current.map((record) => (record.id === updated.id ? updated : record)),
         );
-        toast('BOSS 记录已修正；掉落、门票、统计与消耗详情已按差额更新。');
+        setStatsReload((value) => value + 1);
+        window.dispatchEvent(new Event('quanah-craze:boss-change'));
+        toast(
+          updated.status === 'pending'
+            ? '待确认的 BOSS 记录已更新，确认结算后才会写入统计与现有资源。'
+            : 'BOSS 记录已修正；掉落、门票、统计与消耗详情已按差额更新。',
+        );
       } else {
         const created = await api<BossRecordView>('/api/boss', {
           method: 'POST',
@@ -367,9 +485,7 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
         actualSeconds: '',
         note: '',
       }));
-      setDrops(defaultDropDrafts(form.bossId, selectedDifficulty.id));
-      setExtraDropIds([]);
-      setManualDropId('');
+      resetPoolFor(form.bossId, selectedDifficulty.id);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -458,8 +574,8 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
           <div className="eyebrow">BOSS LOOT LEDGER</div>
           <h1>每一次通关，都有据可查。</h1>
           <p>
-            记录 BOSS 与难度、通关次数、门票、可选实际用时和掉落。默认不掉入普通难度；
-            保存后先生成待确认记录，确认结算才会写入统计与现有资源。
+            记录 BOSS 与难度、通过次数、门票、可选实际用时和实际掉落。每条记录只展示自己的掉落池，
+            留空 = 未记录，0 = 明确没有；确认结算才写入统计与现有资源。
           </p>
         </div>
         <a className="button button-quiet" href="#/goals">
@@ -491,12 +607,8 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
               <select
                 aria-label="BOSS难度"
                 value={form.difficulty}
-                disabled={editingBossId !== null}
                 onChange={(event) =>
-                  setForm((current) => ({
-                    ...current,
-                    difficulty: event.target.value as BossDifficulty,
-                  }))
+                  changeDifficulty(event.target.value as BossDifficulty)
                 }
               >
                 {selectedBoss.difficulties.map((difficulty) => (
@@ -506,20 +618,27 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
                 ))}
               </select>
             </label>
-            <label className="field-block">
-              <span className="field-label">通过次数</span>
-              <input
-                aria-label="通过次数"
-                inputMode="numeric"
-                value={form.clears}
-                onChange={(event) =>
-                  setForm((current) => ({
-                    ...current,
-                    clears: event.target.value.replace(/\D/g, ''),
-                  }))
-                }
-              />
-            </label>
+            <div className="field-block boss-clears-field">
+              <label className="field-label" htmlFor="boss-clears">
+                通过次数
+              </label>
+              <div className="boss-clears-stepper">
+                <StepButton label="通行次数减1" onStep={() => adjustClears(-1)} />
+                <input
+                  id="boss-clears"
+                  aria-label="通过次数"
+                  inputMode="numeric"
+                  value={form.clears}
+                  onChange={(event) =>
+                    setForm((current) => ({
+                      ...current,
+                      clears: event.target.value.replace(/\D/g, ''),
+                    }))
+                  }
+                />
+                <StepButton label="通行次数加1" onStep={() => adjustClears(1)} />
+              </div>
+            </div>
             <label className="field-block">
               <span className="field-label">
                 实际门票消耗 <small>留空自动 = {defaultTickets ?? '—'}</small>
@@ -563,7 +682,7 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
               >
                 {catalog.loadouts.map((loadout) => (
                   <option key={loadout.slot} value={loadout.slot}>
-                    {loadout.name} · 掉率加成 {formatDropRate(loadout.dropRateBp)}
+                    {loadout.name}
                   </option>
                 ))}
               </select>
@@ -580,121 +699,163 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
               />
             </label>
           </div>
-          <div className="boss-rate-note">
-            实际掉率 = min(100%, 基础掉率 × (1 + 加成% / 100))；
-            当前方案掉率加成 <strong>{formatDropRate(dropBonusBp)}</strong>。
-            独立权重折扣只作为理论上限参考。
-          </div>
           <div className="boss-drop-head">
             <h3>掉落记录</h3>
-            <span>数量留空 = 未记录，0 = 明确没有；隐藏道具不会显示</span>
+            <span>当前掉落池 {poolIds.length} 项 · 只记录实际掉落；留空 = 未记录，0 = 明确没有</span>
           </div>
           <div className="boss-drop-list">
             {visibleDropIds.map((resourceId) => {
               const resource = resourceById.get(resourceId)!;
-              const presetBp = presetDropRateBp(form.bossId, form.difficulty, resourceId);
-              const draft = drops[resourceId] ?? {
-                quantity: '',
-                dropClears: '',
-                manualBaseRate: '',
-              };
-              const manual = parseBaseRate(draft.manualBaseRate);
-              const effectiveBase = manual === 'invalid' ? null : manual ?? presetBp;
-              const effectiveActual =
-                effectiveBase === null
-                  ? null
-                  : actualPresetRateBp(effectiveBase, dropBonusBp);
+              const isQcoinRow = resourceId === 'qcoin';
+              const isChaoticBox = resourceId === BOSS_CHAOTIC_BOX_RESOURCE_ID;
+              const isGiantMass = resourceId === BOSS_GIANT_MASS_RESOURCE_ID;
+              const displayName = isQcoinRow ? 'Q币 ×10' : resource.name;
+              const draft = drops[resourceId] ?? { quantity: '' };
+              const boxQuantity = Number(draft.quantity || 0);
+              const allocatedBoxes = BOSS_CHAOTIC_BOX_CHOICES.reduce(
+                (sum, choice) => sum + (boxChoices[choice.resourceId] ?? 0),
+                0,
+              );
               return (
                 <div className="boss-drop-row" key={resourceId}>
                   <div className="boss-drop-name">
                     <ResourceIcon resource={resource} size={34} />
                     <div>
-                      <strong>{resource.name}</strong>
+                      <strong>{displayName}</strong>
                       <small>
-                        {presetBp === null
-                          ? '掉率未知 / 待补充'
-                          : `预设基础 ${formatDropRate(presetBp)}`}
+                        {isQcoinRow
+                          ? '每枚折合 10 Q币，并入 Q币合计'
+                          : isChaoticBox
+                            ? '每次开箱由玩家手动自选 7 项之一'
+                            : isGiantMass
+                              ? '使用后获得 Quanah Crystal ×100'
+                          : '仅按实际掉落计入统计'}
                       </small>
                     </div>
                   </div>
                   <label className="field-block">
                     <span className="field-label">数量</span>
                     <input
-                      aria-label={`BOSS掉落 ${resource.name} 数量`}
+                      aria-label={`BOSS掉落 ${displayName} 数量`}
                       inputMode="numeric"
                       placeholder="未记录"
                       value={draft.quantity}
-                      onChange={(event) =>
-                        setDrop(resourceId, {
-                          quantity: event.target.value.replace(/\D/g, ''),
-                        })
-                      }
+                      onChange={(event) => setDropQuantity(resourceId, event.target.value)}
                     />
                   </label>
-                  {Number(form.clears) > 1 && (
-                    <label className="field-block">
-                      <span className="field-label">有掉落通关次数</span>
-                      <input
-                        aria-label={`BOSS掉落 ${resource.name} 有掉落通关次数`}
-                        inputMode="numeric"
-                        placeholder="留空自动兜底"
-                        value={draft.dropClears}
-                        onChange={(event) =>
-                          setDrop(resourceId, {
-                            dropClears: event.target.value.replace(/\D/g, ''),
-                          })
-                        }
-                      />
-                    </label>
-                  )}
-                  <label className="field-block">
-                    <span className="field-label">基础掉率覆盖（%）</span>
-                    <input
-                      aria-label={`BOSS掉落 ${resource.name} 基础掉率覆盖`}
-                      inputMode="decimal"
-                      placeholder={presetBp === null ? '手动补录' : formatDropRate(presetBp)}
-                      value={draft.manualBaseRate}
-                      onChange={(event) =>
-                        setDrop(resourceId, { manualBaseRate: event.target.value })
-                      }
-                    />
-                  </label>
+                  <button
+                    type="button"
+                    className="text-action subtle boss-drop-remove"
+                    title="从本条记录的掉落池移除"
+                    onClick={() => removeDropFromPool(resourceId)}
+                  >
+                    从本池移除
+                  </button>
                   <small className="boss-drop-formula">
-                    {effectiveBase === null
-                      ? '未知掉率；填写后显示理论折算'
-                      : effectiveActual === null
-                        ? '基础掉率格式无效'
-                        : `${formatDropRate(effectiveBase)} × (1 + ${formatDropRate(dropBonusBp ?? 0)}/100) = ${(effectiveActual / 100).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}%`}
+                    {isQcoinRow
+                      ? 'Q币按 ×10 面额折算，并入 Q币合计；实际掉落总数 ÷ 实际通过次数。'
+                      : BOSS_DROP_NOTES[resourceId] ??
+                        '统计展示实际掉落总数与实际通过次数，并计算单次平均实际掉落。'}
                   </small>
+                  {isChaoticBox && boxQuantity > 0 && (
+                    <div className="boss-box-chooser">
+                      <div className="boss-box-chooser-head">
+                        <strong>混沌漆黑饰品箱 · 开箱自选</strong>
+                        <span className={allocatedBoxes === boxQuantity ? 'is-complete' : undefined}>
+                          已选 {allocatedBoxes} / {boxQuantity}
+                        </span>
+                      </div>
+                      <div className="boss-box-choice-grid">
+                        {BOSS_CHAOTIC_BOX_CHOICES.map((choice) => {
+                          const count = boxChoices[choice.resourceId] ?? 0;
+                          return (
+                            <div className="boss-box-choice" key={choice.resourceId}>
+                              <span>{choice.label}</span>
+                              <div className="boss-box-stepper">
+                                <button
+                                  type="button"
+                                  aria-label={`自选 ${choice.label} 减少`}
+                                  disabled={count <= 0}
+                                  onClick={() => adjustBoxChoice(choice.resourceId, -1)}
+                                >
+                                  −
+                                </button>
+                                <b>{count}</b>
+                                <button
+                                  type="button"
+                                  aria-label={`自选 ${choice.label} 增加`}
+                                  disabled={allocatedBoxes >= boxQuantity}
+                                  onClick={() => adjustBoxChoice(choice.resourceId, 1)}
+                                >
+                                  +1
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <small>
+                        不是系统随机分配。每记录 1 个箱子必须手动选择 1 件；确认结算后对应物品数量 +1。
+                      </small>
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
-          {manualDropCandidates.length > 0 && (
-            <div className="boss-manual-drop">
-              <label className="field-block">
-                <span className="field-label">手动添加掉落物</span>
-                <select
-                  aria-label="手动添加掉落物"
-                  value={manualDropId}
-                  onChange={(event) => setManualDropId(event.target.value)}
-                >
-                  <option value="">选择未列出的 BOSS 掉落物</option>
-                  {manualDropCandidates.map((id) => (
-                    <option key={id} value={id}>
-                      {resourceById.get(id)?.name ?? id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <button
-                type="button"
-                className="button button-quiet"
-                disabled={!manualDropId}
-                onClick={addManualDrop}
+          <div className="boss-manual-drop">
+            <label className="field-block">
+              <span className="field-label">继续增加掉落物 / 记录项</span>
+              <select
+                aria-label="手动添加掉落物"
+                value={manualDropId}
+                disabled={manualDropCandidates.length === 0}
+                onChange={(event) => setManualDropId(event.target.value)}
               >
-                <Icon name="plus" size={15} /> 添加掉落行
-              </button>
+                <option value="">
+                  {manualDropCandidates.length === 0
+                    ? '所有可用掉落物都已在当前掉落池中'
+                    : '选择要加入当前掉落池的物品'}
+                </option>
+                {manualDropCandidates.map((id) => (
+                  <option key={id} value={id}>
+                    {resourceById.get(id)?.name ?? id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="button button-quiet"
+              disabled={!manualDropId}
+              onClick={addManualDrop}
+            >
+              <Icon name="plus" size={15} /> 增加
+            </button>
+          </div>
+          {!hidden.has('qcoin') && (
+            <div className="boss-dismantle-entry">
+              <div>
+                <h3>分解获得 Q币</h3>
+                <p>
+                  与刷怪、爬塔同口径：填“分解后单颗 Q币总数”，再减去本局直接掉落的单颗 Q币。
+                  Q币 ×10 不参与减法，但仍计入 Q币合计。
+                </p>
+              </div>
+              <label className="field-block">
+                <span className="field-label">分解后单颗 Q币总数 <small>可选</small></span>
+                <input
+                  aria-label="BOSS分解后单颗Q币总数"
+                  inputMode="numeric"
+                  placeholder="未记录"
+                  value={dismantleInput}
+                  onChange={(event) => setDismantleInput(normalizeCountInput(event.target.value))}
+                />
+              </label>
+              <small>
+                确认结算时才把分解所得加入现有资源的单颗 Q币，并计入 BOSS 统计的 Q币合计；
+                修正和删除时按差值回滚。
+              </small>
             </div>
           )}
           <div className="boss-form-actions">
@@ -753,6 +914,14 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
                       >
                         放弃本局
                       </button>
+                      <button
+                        type="button"
+                        className="button button-quiet"
+                        onClick={() => beginRecordEdit(record)}
+                        disabled={busyId === record.id}
+                      >
+                        修正
+                      </button>
                     </div>
                   )}
                   {record.status === 'completed' && (
@@ -784,20 +953,38 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
                 )}
                 <div className="boss-record-meta">
                   <span>装备方案：{record.loadout?.name ?? '未记录'}</span>
-                  <span>掉率加成：{formatDropRate(record.loadout?.dropRateBp ?? null)}</span>
+                  <span>掉落池：{record.dropPool.length} 项</span>
                   {record.loadout?.panelValue !== null && record.loadout?.panelValue !== undefined && <span>面板：{record.loadout.panelValue}</span>}
+                  {record.chaoticBoxChoices.length > 0 && (
+                    <span>
+                      混沌漆黑饰品箱自选：
+                      {record.chaoticBoxChoices
+                        .map(
+                          (choice) =>
+                            `${resourceById.get(choice.resourceId)?.name ?? choice.resourceId} +${choice.quantity}`,
+                        )
+                        .join('、')}
+                    </span>
+                  )}
+                  {record.dismantleTotalSingleQcoin !== null && (
+                    <span>
+                      分解后单颗 Q币：{record.dismantleTotalSingleQcoin.toLocaleString('zh-CN')}
+                      {' · '}分解所得：{(record.dismantledQcoin ?? 0).toLocaleString('zh-CN')}
+                    </span>
+                  )}
                   {record.note && <span>备注：{record.note}</span>}
                 </div>
                 {record.loot.length > 0 && (
                   <div className="boss-loot-view">
                     {record.loot.map((line) => (
                       <span key={`${line.resourceId}-${line.variantId ?? ''}`}>
-                        {line.resourceName}{line.variantLabel ? `（${line.variantLabel}）` : ''} × {line.normalizedQuantity}
+                        {line.resourceId === 'qcoin'
+                          ? `Q币 ${line.variantLabel ?? '单颗'} × ${line.quantity}（折合 ${line.normalizedQuantity} Q币）`
+                          : `${line.resourceName}${line.variantLabel ? `（${line.variantLabel}）` : ''} × ${line.normalizedQuantity}`}
                         <small>
-                          {line.baseRateSource === 'unknown'
-                            ? '基础掉率未知'
-                            : `基础 ${formatDropRate(line.baseRateBp)}`}
-                          {record.clears > 1 && ` · 有掉落 ${line.resolvedDropClears}/${record.clears} 次${line.dropClearsFallback ? '（兜底）' : ''}`}
+                          {line.resourceId === 'qcoin'
+                            ? '并入 Q币合计'
+                            : '实际掉落'}
                         </small>
                       </span>
                     ))}
@@ -813,7 +1000,7 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
         <div className="section-heading">
           <div>
             <div className="eyebrow">BOSS ANALYTICS</div>
-            <h2>BOSS 掉率统计</h2>
+            <h2>BOSS 实际掉落统计</h2>
           </div>
           <button className="button button-quiet" onClick={() => void exportCsv()}>
             <Icon name="download" size={16} /> 导出 BOSS CSV
@@ -858,17 +1045,6 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
             </select>
           </label>
           <label className="field-block">
-            <span className="field-label">掉率口径</span>
-            <select
-              aria-label="BOSS掉率口径"
-              value={filters.rateMode}
-              onChange={(event) => setFilters((c) => ({ ...c, rateMode: event.target.value as BossRateMode }))}
-            >
-              <option value="at_least_one">按局至少 1 件</option>
-              <option value="expected_quantity">按总件数期望</option>
-            </select>
-          </label>
-          <label className="field-block">
             <span className="field-label">开始日期</span>
             <input aria-label="BOSS统计开始日期" type="date" value={filters.from} onChange={(event) => setFilters((c) => ({ ...c, from: event.target.value }))} />
           </label>
@@ -901,7 +1077,7 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
                       获得 {bucket.totalQuantity}
                     </span>
                   </summary>
-                  <BossDropStatsTable bucket={bucket} rateMode={stats.rateMode} />
+                  <BossDropStatsTable bucket={bucket} />
                 </details>
               ))
             )}
@@ -926,10 +1102,10 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
             <p className="stats-footnote">
               <Icon name="info" size={16} />
               <span>
-                至少 1 件概率 = 有掉落通关次数 ÷ 有记录该物品的通过次数；
-                每局期望 = 总件数 ÷ 有记录该物品的通过次数。未填写有掉落次数时用 min(总件数, 通过次数) 兜底并标记；
-                未确认和已放弃不计。预设折算已套用该局装备方案快照的掉率加成并封顶 100%，实际掉率优先于理论估算。
-                独立权重折扣仅作理论上限参考。
+                统一按实际口径：实际掉落总数（多规格按面额合并）÷ 实际通过次数 = 单次平均实际掉落。
+                只展示当前 BOSS / 难度掉落池内配置的物品；池内累计掉落为 0 也照常显示。
+                通过次数只统计已确认记录；待确认与已放弃不计。通过次数为 0 时显示“—/暂无法计算”。
+                索尔艾尔达碎片已从全部 BOSS 掉落池与展示中移除。
               </span>
             </p>
           </>
@@ -941,49 +1117,33 @@ export function BossPage({ catalog }: { catalog: CatalogResponse }) {
 
 function BossDropStatsTable({
   bucket,
-  rateMode,
 }: {
   bucket: BossStatsBucket;
-  rateMode: BossRateMode;
 }) {
   return (
     <div className="table-scroll">
       <table className="data-table boss-drop-stats-table">
         <thead>
           <tr>
-            <th>掉落物</th><th>获得件数</th><th>实测至少1件</th><th>实测每局期望</th>
-            <th>预设折算至少1件</th><th>预设折算期望</th><th>预设折算单次掉率</th>
-            <th>优先参考</th>
+            <th>掉落物</th>
+            <th>实际掉落总数</th>
+            <th>实际通过次数</th>
+            <th>单次平均实际掉落（总数 ÷ 通过次数）</th>
           </tr>
         </thead>
         <tbody>
-          {bucket.drops.map((drop) => {
-            const useActual =
-              rateMode === 'at_least_one'
-                ? drop.actualAtLeastOneRate !== null
-                : drop.actualExpectedQuantity !== null;
-            return (
-              <tr key={drop.resourceId}>
-                <td>{drop.resourceName}</td>
-                <td>{drop.quantity}</td>
-                <td>
-                  {formatRate(drop.actualAtLeastOneRate)}
-                  {drop.actualAtLeastOneFallback && <small className="muted-tag">兜底</small>}
-                </td>
-                <td>{formatNumber(drop.actualExpectedQuantity, 4)}</td>
-                <td>{formatRate(drop.presetAtLeastOneRate)}</td>
-                <td>{formatNumber(drop.presetExpectedQuantity, 4)}</td>
-                <td>{drop.presetQuotedRateBp === null ? '—' : `${formatNumber(drop.presetQuotedRateBp / 100, 2)}%`}</td>
-                <td>
-                  {useActual
-                    ? '历史实际'
-                    : drop.presetAtLeastOneRate !== null || drop.presetExpectedQuantity !== null
-                      ? '理论估算'
-                      : '—'}
-                </td>
-              </tr>
-            );
-          })}
+          {bucket.drops.map((drop) => (
+            <tr key={drop.resourceId}>
+              <td>{drop.resourceName}</td>
+              <td>{drop.quantity.toLocaleString('zh-CN')}</td>
+              <td>{drop.clears}</td>
+              <td>
+                {drop.avgPerClear === null
+                  ? '— 暂无法计算'
+                  : formatNumber(drop.avgPerClear, 4)}
+              </td>
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>

@@ -74,15 +74,15 @@ describe('预置目录、模式和装备方案', () => {
       '二带一队伍',
     ]);
     const byId = new Map(catalog.resources.map((resource) => [resource.id, resource]));
-    expect(catalog.resources).toHaveLength(35);
+    expect(catalog.resources).toHaveLength(38);
     expect(byId.has('monster-card')).toBe(false);
     expect(byId.has('prismatic-jewel')).toBe(false);
     expect(byId.has(newPrismatic)).toBe(true);
     expect(byId.get('sacred-symbol-selector-coupon')?.name).toBe('原初徽章交换券');
     expect(byId.get('arcane-symbol-selector-coupon')?.name).toBe('神秘徽章交换券');
     expect(byId.get('sol-erda-fragment')?.name).toBe('索尔艾尔达碎片');
-    expect(byId.get('grindstone-of-life')?.name).toBe('生命研磨石');
-    expect(byId.get('mapae-fragment')?.name).toBe('马牌');
+    expect(byId.get('grindstone-of-life')?.name).toBe('生命研磨石 / 磨刀石');
+    expect(byId.get('mapae-fragment')?.name).toBe('马牌碎片');
     expect(byId.get('exp')?.name).toBe('经验值');
     expect(byId.get('qcoin')?.variants.map((variant) => variant.label)).toEqual([
       '单颗',
@@ -109,11 +109,17 @@ describe('预置目录、模式和装备方案', () => {
       ),
     ).toBe(true);
     for (const id of [newPrismatic, 'purple-jewel', 'red-jewel']) {
-      expect(byId.get(id)?.scopes).toEqual(['tower', 'boss']);
+      expect(byId.get(id)?.scopes).toEqual(['tower']);
     }
-    for (const id of ['sacred-symbol-selector-coupon', 'arcane-symbol-selector-coupon', 'sol-erda-fragment']) {
+    for (const id of ['sacred-symbol-selector-coupon', 'arcane-symbol-selector-coupon']) {
       expect(byId.get(id)?.scopes).toContain('boss');
     }
+    expect(byId.get('sol-erda-fragment')?.scopes).not.toContain('boss');
+    expect(byId.get('grindstone-of-life')?.scopes).toContain('boss');
+    expect(byId.get('mapae-fragment')?.scopes).toContain('boss');
+    expect(byId.get('berserked')).toMatchObject({ name: '狂暴', icon: 'boss/berserked.png' });
+    expect(byId.get('chaotic-pitched-accessory-box')).toMatchObject({ name: '混沌漆黑饰品箱' });
+    expect(byId.get('giant-quanah-crystal-mass')).toMatchObject({ name: '巨型奎纳水晶块' });
     expect(byId.get(newPrismatic)?.name).toBe('彩宝石');
     expect(byId.get('purple-jewel')?.name).toBe('紫宝石');
     expect(byId.get(upperBox)?.name).toBe('辉耀箱子：上四');
@@ -123,7 +129,7 @@ describe('预置目录、模式和装备方案', () => {
       expect(byId.get(id)?.scopes).toEqual(['tower', 'boss']);
     }
     expect(byId.get('monster-card')).toBeUndefined();
-    expect(catalog.limits).toEqual({ huntMaxSeconds: 5999 });
+    expect(catalog.limits.huntMaxSeconds).toBeGreaterThan(6000);
     expect(catalog.loadouts).toHaveLength(3);
     expect(catalog.loadouts.every((loadout) => !loadout.name.includes('预设'))).toBe(true);
     expect(catalog.settings).toEqual({
@@ -262,31 +268,33 @@ describe('刷怪补录、爬塔计时和取整', () => {
     expect(group.resources.some((row) => row.resourceId === 'monster-card')).toBe(false);
   });
 
-  it('刷怪用时上限为 99 分 59 秒，超限拒绝', () => {
+  it('多次刷怪不强制用时且取消 99 分 59 秒上限', () => {
     const { ledger } = setup();
-    expectAppError(
-      () => createHunt(ledger, { durationSeconds: 6000 }),
-      'DURATION_LIMIT',
-    );
     expectAppError(
       () => createHunt(ledger, { durationSeconds: 0 }),
       'INVALID_DURATION',
     );
-    const longHunt = createHunt(ledger, { durationSeconds: 1801 });
+    const longHunt = createHunt(ledger, { durationSeconds: 6000 });
+    expect(longHunt.actualMs).toBe(6_000_000);
     ledger.finalizeSession(longHunt.id);
-    expect(() => createHunt(ledger, { durationSeconds: 5999 })).not.toThrow();
+    expect(() => createHunt(ledger, { durationSeconds: 600_000 })).not.toThrow();
+    const { ledger: second } = setup();
+    const untimed = createHunt(second, { durationSeconds: null });
+    expect(untimed.actualMs).toBeNull();
+    const completed = second.finalizeSession(untimed.id);
+    expect(completed.status).toBe('completed');
+    expect(completed.effectiveSeconds).toBeNull();
   });
 
-  it('取整后为 0 不允许结算，调小单位后可以', () => {
+  it('刷怪可选计时取整后为 0 仍可结算，只影响均产分母', () => {
     const { ledger } = setup();
     const session = createHunt(ledger, {
       durationSeconds: 30,
       roundingStepSeconds: 60,
     });
-    expectAppError(() => ledger.finalizeSession(session.id), 'ZERO_EFFECTIVE_DURATION');
-    ledger.updateSession(session.id, { roundingStepSeconds: 10 });
     const completed = ledger.finalizeSession(session.id);
-    expect(completed.effectiveSeconds).toBe(30);
+    expect(completed.status).toBe('completed');
+    expect(completed.effectiveSeconds).toBe(0);
   });
 
   it('爬塔手动计时无 450 分钟上限，结束后才填写楼层', () => {
@@ -455,6 +463,133 @@ describe('Q币、装备分解、覆盖和加权均产', () => {
     expect(row.usedEffectiveSeconds).toBe(60);
     expect(row.rate).toBe('25.00');
     expect(row.variants.every((variant) => variant.recordedCount === 0)).toBe(true);
+  });
+
+  it('爬塔确认结算也把分解所得单颗 Q币加入库存和统计', () => {
+    const { ledger, advance } = setup();
+    const tower = createTower(ledger, { roundingStepSeconds: 1 });
+    advance(60_000);
+    ledger.stopSession(tower.id);
+    ledger.updateSession(tower.id, { floorStart: 1, floorEnd: 12 });
+    const saved = ledger.saveSessionDetails(tower.id, {
+      entries: [
+        { resourceId: 'qcoin', variantId: 'qcoin-1', quantity: 10 },
+        { resourceId: 'qcoin', variantId: 'qcoin-10', quantity: 1 },
+        { resourceId: 'qcoin', variantId: 'qcoin-100', quantity: 1 },
+      ],
+      dismantleTotalSingleQcoin: 50,
+    });
+    expect(saved.dismantledQcoin).toBe(40);
+
+    ledger.finalizeSession(tower.id);
+    let inventory = inventoryMap(ledger);
+    expect(inventory.get('qcoin|qcoin-1')?.quantity).toBe(50);
+    expect(inventory.get('qcoin|qcoin-10')?.quantity).toBe(1);
+    expect(inventory.get('qcoin|qcoin-100')?.quantity).toBe(1);
+    const row = ledger
+      .getStats()
+      .groups.flatMap((group) => group.resources)
+      .find((resource) => resource.resourceId === 'qcoin')!;
+    expect(row.directQuantity).toBe(120);
+    expect(row.dismantledQuantity).toBe(40);
+    expect(row.quantity).toBe(160);
+    expect(row.rate).toBe('160.00');
+
+    // 修正只调整分解所得；×10 和 ×100 的直接掉落不参与减法。
+    const corrected = ledger.correctSession(tower.id, {
+      reason: '修正爬塔分解后的单颗总数',
+      dismantleTotalSingleQcoin: 30,
+    });
+    expect(corrected.dismantledQcoin).toBe(20);
+    inventory = inventoryMap(ledger);
+    expect(inventory.get('qcoin|qcoin-1')?.quantity).toBe(30);
+    expect(inventory.get('qcoin|qcoin-10')?.quantity).toBe(1);
+    expect(inventory.get('qcoin|qcoin-100')?.quantity).toBe(1);
+    expect(
+      ledger
+        .getStats()
+        .groups[0]!
+        .resources.find((resource) => resource.resourceId === 'qcoin')!.quantity,
+    ).toBe(140);
+  });
+
+  it('爬塔分解调减时库存不足会整笔回滚修正', () => {
+    const { ledger, advance } = setup();
+    const tower = createTower(ledger, { roundingStepSeconds: 1 });
+    advance(60_000);
+    ledger.stopSession(tower.id);
+    ledger.updateSession(tower.id, { floorStart: 1, floorEnd: 12 });
+    ledger.saveSessionDetails(tower.id, {
+      entries: [],
+      dismantleTotalSingleQcoin: 20,
+    });
+    ledger.finalizeSession(tower.id);
+    ledger.updateInventory([{ resourceId: 'qcoin', variantId: 'qcoin-1', quantity: 0 }]);
+
+    expectAppError(
+      () =>
+        ledger.correctSession(tower.id, {
+          reason: '尝试下调分解 Q币',
+          dismantleTotalSingleQcoin: 0,
+        }),
+      'INVENTORY_INSUFFICIENT',
+    );
+    expect(ledger.getSession(tower.id).dismantleTotalSingleQcoin).toBe(20);
+    expect(
+      inventoryMap(ledger).get('qcoin|qcoin-1')?.quantity,
+    ).toBe(0);
+    expect(
+      ledger
+        .getStats()
+        .groups[0]!
+        .resources.find((resource) => resource.resourceId === 'qcoin')!.quantity,
+    ).toBe(20);
+  });
+
+  it('删除已完成爬塔记录会软作废、退出统计并回滚现有资源；库存不足整笔失败', () => {
+    const { ledger, advance } = setup();
+    const tower = createTower(ledger, { roundingStepSeconds: 1 });
+    advance(60_000);
+    ledger.stopSession(tower.id);
+    ledger.updateSession(tower.id, { floorStart: 1, floorEnd: 5 });
+    ledger.saveSessionDetails(tower.id, {
+      entries: [],
+      dismantleTotalSingleQcoin: 20,
+    });
+    ledger.finalizeSession(tower.id);
+    expect(inventoryMap(ledger).get('qcoin|qcoin-1')?.quantity).toBe(20);
+
+    const deleted = ledger.deleteCompletedSession(tower.id);
+    expect(deleted.deleted).toBe(true);
+    expect(deleted.session.status).toBe('void');
+    expect(deleted.session.inventoryApplied).toBe(false);
+    expect(deleted.session.voidReason).toContain('已删除记录');
+    expect(deleted.session.loot).toEqual([]);
+    expect(inventoryMap(ledger).get('qcoin|qcoin-1')?.quantity).toBe(0);
+    expect(ledger.getStats().groups).toHaveLength(0);
+    expect(ledger.listSessions()).toHaveLength(1);
+
+    const second = createTower(ledger, { roundingStepSeconds: 1 });
+    advance(60_000);
+    ledger.stopSession(second.id);
+    ledger.updateSession(second.id, { floorStart: 1, floorEnd: 5 });
+    ledger.saveSessionDetails(second.id, {
+      entries: [],
+      dismantleTotalSingleQcoin: 7,
+    });
+    ledger.finalizeSession(second.id);
+    ledger.updateInventory([{ resourceId: 'qcoin', variantId: 'qcoin-1', quantity: 0 }]);
+    expectAppError(
+      () => ledger.deleteCompletedSession(second.id),
+      'INVENTORY_INSUFFICIENT',
+    );
+    expect(ledger.getSession(second.id).status).toBe('completed');
+    expect(
+      ledger
+        .getStats()
+        .groups[0]!
+        .resources.find((resource) => resource.resourceId === 'qcoin')!.quantity,
+    ).toBe(7);
   });
 
   it('多局均产按有效时长加权，未记录的局不进入该物品的分母', () => {
@@ -727,7 +862,7 @@ describe('修正、默认设置和备份', () => {
     expect(fresh.rateDecimals).toBe(3);
   });
 
-  it('完整备份升级为 v4，包含新表；恢复会还原资源和掉落', () => {
+  it('完整备份升级为 v5，包含新表；恢复会还原资源和掉落', () => {
     const { ledger } = setup();
     const session = createHunt(ledger, {
       durationSeconds: 60,
@@ -739,7 +874,7 @@ describe('修正、默认设置和备份', () => {
       { resourceId: 'exp', quantity: 2000, percentMillionths: 81_516_000 },
     ]);
     const backup = ledger.createBackup();
-    expect(backup.version).toBe(4);
+    expect(backup.version).toBe(7);
     expect(backup.data.inventory).toHaveLength(2);
     expect(backup.data.loadouts).toHaveLength(3);
     ledger.createResource({ name: '稍后删除', category: 'other', scopes: ['hunt'] });

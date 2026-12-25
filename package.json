@@ -1,6 +1,6 @@
 {
   "name": "quanah-tracker",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "description": "Quanah Tracker · Q区本地刷怪与爬塔资源记录工具",

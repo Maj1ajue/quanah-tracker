@@ -196,14 +196,37 @@ describe('本机 HTTP 服务和页面', () => {
     expect(catalog.data.loadouts).toHaveLength(3);
     expect(catalog.data.settings.activeLoadoutSlot).toBe(1);
 
-    const invalid = await json<ApiErrorBody>(harness.base, '/api/sessions', 'POST', {
+    const longHunt = await json<SessionView>(harness.base, '/api/sessions', 'POST', {
       activity: 'hunt',
       sceneId: 'stage-1-1',
       modeId: 'mode-solo',
       durationSeconds: 6000,
     });
-    expect(invalid.status).toBe(400);
-    expect(invalid.data.error.code).toBe('DURATION_LIMIT');
+    expect(longHunt.status).toBe(201);
+    expect(longHunt.data.actualMs).toBe(6_000_000);
+    const longVoid = await json<SessionView>(
+      harness.base,
+      `/api/sessions/${longHunt.data.id}/void`,
+      'POST',
+      { reason: '验证不设刷怪时长上限' },
+    );
+    expect(longVoid.status).toBe(200);
+
+    const untimed = await json<SessionView>(harness.base, '/api/sessions', 'POST', {
+      activity: 'hunt',
+      sceneId: 'stage-1-1',
+      modeId: 'mode-solo',
+    });
+    expect(untimed.status).toBe(201);
+    expect(untimed.data.actualMs).toBeNull();
+    expect(untimed.data.status).toBe('pending');
+    const untimedVoid = await json<SessionView>(
+      harness.base,
+      `/api/sessions/${untimed.data.id}/void`,
+      'POST',
+      { reason: '验证多次刷怪可不填用时' },
+    );
+    expect(untimedVoid.status).toBe(200);
 
     const created = await json<SessionView>(harness.base, '/api/sessions', 'POST', {
       activity: 'hunt',
@@ -348,8 +371,8 @@ describe('本机 HTTP 服务和页面', () => {
     expect(backupResponse.headers.get('content-disposition')).toContain('QuanahTracker-backup-');
     const backup = (await backupResponse.json()) as BackupFile;
     expect(backup.format).toBe('gmsrq-backup');
-    expect(backup.version).toBe(4);
-    expect(backup.data.sessions).toHaveLength(1);
+    expect(backup.version).toBe(7);
+    expect(backup.data.sessions).toHaveLength(3);
     expect(backup.data.loot_entries).toHaveLength(4);
     expect(backup.data.inventory).toHaveLength(5);
     expect(backup.data.loadouts).toHaveLength(3);
@@ -480,6 +503,90 @@ describe('本机 HTTP 服务和页面', () => {
     expect(
       shown.data.groups[0]!.resources.map((resource) => resource.resourceId),
     ).toContain('sacred-symbol-selector-coupon');
+  });
+
+  it('v5 HTTP：手动使用、备件 API 与归档后历史读取', async () => {
+    const harness = await startHarness();
+    const inventory = await json<{ entries: { resourceId: string; variantId: string | null; quantity: number }[] }>(
+      harness.base,
+      '/api/inventory',
+      'PATCH',
+      {
+        entries: [
+          { resourceId: 'prismatic-jewel-gem', quantity: 5 },
+          { resourceId: 'qcoin', variantId: 'qcoin-100', quantity: 2 },
+          { resourceId: 'qcoin', variantId: 'qcoin-10', quantity: 3 },
+          { resourceId: 'qcoin', variantId: 'qcoin-1', quantity: 4 },
+        ],
+      },
+    );
+    expect(inventory.status).toBe(200);
+    const consumed = await json<{ id: number; quantity: number; note: string }>(
+      harness.base,
+      '/api/inventory/consume',
+      'POST',
+      { resourceId: 'prismatic-jewel-gem', quantity: 2, action: 'use' },
+    );
+    expect(consumed.status).toBe(201);
+    expect(consumed.data).toMatchObject({ quantity: 2, note: '手动使用' });
+    const ledger = await json<{
+      inventoryConsumptions: { note: string; resourceId: string }[];
+    }>(harness.base, '/api/inventory/ledger');
+    expect(ledger.data.inventoryConsumptions).toHaveLength(1);
+    expect(ledger.data.inventoryConsumptions[0]).toMatchObject({
+      resourceId: 'prismatic-jewel-gem',
+      note: '手动使用',
+    });
+
+    const equipment = await json<{ equipment: { id: string; name: string }[] }>(
+      harness.base,
+      '/api/forge/equipment',
+    );
+    expect(equipment.data.equipment.some((item) => item.name === '永恒混沌漆黑饰品箱')).toBe(false);
+    const hat = equipment.data.equipment.find((item) => item.name === '永恒法师帽子')!;
+    const instance = await json<{ id: string; seq: number; label: string }>(
+      harness.base,
+      '/api/instances',
+      'POST',
+      { typeId: hat.id, label: 'API 备件' },
+    );
+    expect(instance.status).toBe(201);
+    expect(instance.data).toMatchObject({ seq: 1, label: 'API 备件' });
+    const record = await json<{ id: string; instanceLabel: string }>(
+      harness.base,
+      '/api/forge/records',
+      'POST',
+      {
+        equipmentId: hat.id,
+        instanceId: instance.data.id,
+        type: 'star',
+        nodes: [{ name: 'API 上星', remaining: 220 }],
+      },
+    );
+    expect(record.status).toBe(201);
+    expect(record.data.instanceLabel).toBe('API 备件');
+    const patched = await json<{ label: string; status: string; currentStar: number }>(
+      harness.base,
+      `/api/instances/${instance.data.id}`,
+      'PATCH',
+      { label: 'API 备件改名', status: 'backup', currentStar: 17, potentialTier: '真3' },
+    );
+    expect(patched.data).toMatchObject({
+      label: 'API 备件改名',
+      status: 'backup',
+      currentStar: 17,
+    });
+    const archived = await json<{ recordCount: number }>(
+      harness.base,
+      `/api/instances/${instance.data.id}`,
+      'DELETE',
+    );
+    expect(archived.data.recordCount).toBe(1);
+    const history = await json<{ id: string; instanceArchived: boolean }>(
+      harness.base,
+      `/api/forge/records/${record.data.id}`,
+    );
+    expect(history.data.instanceArchived).toBe(true);
   });
 
   it('退出本地服务接口只接受同源 POST，并触发优雅关闭回调', async () => {

@@ -15,11 +15,13 @@ import {
 import type {
   CatalogResponse,
   CreateSessionInput,
+  InventoryResponse,
   LoadoutView,
   SessionListResponse,
   SessionView,
 } from '../../shared/types.ts';
 import { api, errorMessage } from '../api.ts';
+import { BattleAnalysisHint } from '../components/BattleAnalysisHint.tsx';
 import { GoalOverview } from '../components/GoalOverview.tsx';
 import { Icon } from '../icons.tsx';
 import { readLastSceneId, rememberSceneId } from '../mapMemory.ts';
@@ -35,12 +37,20 @@ import {
   formatDropRate,
   formatPanelValue,
   formatShortDateTime,
+  normalizeCountInput,
   parseCountInput,
   parsePanelValueInput,
   parsePercentToBp,
   sessionTitle,
 } from '../utils.ts';
 import { navigate } from '../App.tsx';
+import {
+  clearSolErdaStartDraft,
+  readSolErdaStartDraft,
+  SOL_ERDA_START_DRAFT_KEY,
+  writeSolErdaStartDraft,
+  type SolErdaStartDraft,
+} from '../solErda.ts';
 
 const STEP_PRESETS = [1, 10, 30, 60];
 
@@ -60,7 +70,7 @@ export function HomePage({
   const [sceneId, setSceneId] = useState(() => readLastSceneId(activeScenes));
   const [modeId, setModeId] = useState(activeModes[0]?.id ?? '');
   const [durationMinutes, setDurationMinutes] = useState('');
-  const [durationExtraSeconds, setDurationExtraSeconds] = useState('0');
+  const [durationExtraSeconds, setDurationExtraSeconds] = useState('');
   const [kills, setKills] = useState('');
   const [step, setStep] = useState(String(catalog.settings.defaultRoundingStepSeconds));
   const [decimals, setDecimals] = useState(String(catalog.settings.defaultRateDecimals));
@@ -69,6 +79,14 @@ export function HomePage({
   const [formError, setFormError] = useState<string | null>(null);
   const [loadoutEditing, setLoadoutEditing] = useState<LoadoutView | null>(null);
   const [activatingSlot, setActivatingSlot] = useState<number | null>(null);
+  const [inventory, setInventory] = useState<InventoryResponse | null>(null);
+  const [solErdaStart, setSolErdaStart] = useState('');
+  const [solErdaEnd, setSolErdaEnd] = useState('');
+  const [solStartEdited, setSolStartEdited] = useState(false);
+  const [solDraft, setSolDraft] = useState<SolErdaStartDraft | null>(readSolErdaStartDraft);
+  const [preStartInput, setPreStartInput] = useState(
+    () => readSolErdaStartDraft()?.quantity.toString() ?? '',
+  );
 
   const loadSessions = useCallback(async () => {
     try {
@@ -83,6 +101,56 @@ export function HomePage({
   useEffect(() => {
     void loadSessions();
   }, [loadSessions]);
+
+  useEffect(() => {
+    const loadInventory = () => {
+      api<InventoryResponse>('/api/inventory')
+        .then((data) => setInventory(data))
+        .catch(() => undefined);
+    };
+    loadInventory();
+    const onInventory = () => loadInventory();
+    window.addEventListener('quanah-craze:inventory-change', onInventory);
+    return () => window.removeEventListener('quanah-craze:inventory-change', onInventory);
+  }, []);
+
+  useEffect(() => {
+    const onDraftChange = () => {
+      const next = readSolErdaStartDraft();
+      setSolDraft(next);
+      setPreStartInput(next?.quantity.toString() ?? '');
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === SOL_ERDA_START_DRAFT_KEY || event.key === null) onDraftChange();
+    };
+    window.addEventListener('quanah-craze:sol-erda-draft-change', onDraftChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('quanah-craze:sol-erda-draft-change', onDraftChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activity !== 'hunt' || solStartEdited) return;
+    if (solDraft) {
+      setSolErdaStart(String(solDraft.quantity));
+      return;
+    }
+    if (!inventory) return;
+    const held = inventory.entries.find(
+      (entry) => entry.resourceId === 'sol-erda-fragment' && entry.variantId === null,
+    )?.quantity;
+    setSolErdaStart(held === undefined ? '' : String(held));
+  }, [activity, inventory, solDraft, solStartEdited]);
+
+  useEffect(() => {
+    if (preStartInput !== '' || solDraft || !inventory) return;
+    const held = inventory.entries.find(
+      (entry) => entry.resourceId === 'sol-erda-fragment' && entry.variantId === null,
+    )?.quantity;
+    if (held !== undefined) setPreStartInput(String(held));
+  }, [inventory, solDraft, preStartInput]);
 
   const hasRunning = sessions.some((session) => session.status === 'running');
   useEffect(() => {
@@ -169,28 +237,38 @@ export function HomePage({
     };
 
     if (activity === 'hunt') {
-      const minutes = Number(durationMinutes);
-      const seconds = Number(durationExtraSeconds);
-      if (
-        !Number.isInteger(minutes) ||
-        minutes < 0 ||
-        !Number.isInteger(seconds) ||
-        seconds < 0 ||
-        seconds > 59
-      ) {
-        setFormError('实际用时请填写非负整数分钟和 0–59 秒。');
-        return;
-      }
-      const durationSeconds = minutes * 60 + seconds;
-      try {
-        validateHuntDuration(durationSeconds);
-      } catch (error) {
-        setFormError(error instanceof RuleError ? error.message : errorMessage(error));
-        return;
-      }
-      if (stepSeconds > durationSeconds) {
-        setFormError('用时取整单位不能大于本局实际用时。');
-        return;
+      // 多次刷怪汇总不强制实际用时，留空即为未记录；填写时不设 99 分钟上限。
+      const minutesText = durationMinutes.trim();
+      const secondsText = durationExtraSeconds.trim();
+      if (minutesText !== '' || secondsText !== '') {
+        const minutes = minutesText === '' ? 0 : Number(minutesText);
+        const seconds = secondsText === '' ? 0 : Number(secondsText);
+        if (
+          !Number.isInteger(minutes) ||
+          minutes < 0 ||
+          !Number.isInteger(seconds) ||
+          seconds < 0 ||
+          seconds > 59
+        ) {
+          setFormError('可选实际用时请填写非负整数分钟和 0–59 秒；两栏都留空表示未记录。');
+          return;
+        }
+        const durationSeconds = minutes * 60 + seconds;
+        if (durationSeconds <= 0) {
+          setFormError('可选实际用时需大于 0 秒，或两栏都留空表示未记录。');
+          return;
+        }
+        try {
+          validateHuntDuration(durationSeconds);
+        } catch (error) {
+          setFormError(error instanceof RuleError ? error.message : errorMessage(error));
+          return;
+        }
+        if (stepSeconds > durationSeconds) {
+          setFormError('用时取整单位不能大于已填写的可选实际用时。');
+          return;
+        }
+        payload.durationSeconds = durationSeconds;
       }
       if (!sceneId || !modeId) {
         setFormError('请选择场景和模式。');
@@ -206,8 +284,32 @@ export function HomePage({
       }
       payload.sceneId = sceneId;
       payload.modeId = modeId;
-      payload.durationSeconds = durationSeconds;
       payload.monsterKills = killsValue;
+      const startText = solErdaStart.trim();
+      const endText = solErdaEnd.trim();
+      // 起始数量会自动从现有资源预填；未填写结束时按“未记录差值”处理，
+      // 不因单个自动预填值阻止保存多次刷怪汇总。
+      if (startText !== '' && endText !== '') {
+        const start = parseCountInput(startText);
+        const end = parseCountInput(endText);
+        if (start === null || end === null) {
+          setFormError('索尔艾尔达碎片的开始前数量与结束后数量都必须是非负整数。');
+          return;
+        }
+        if (end < start) {
+          if (
+            !window.confirm(
+              `索尔艾尔达碎片结束数量（${end}）小于开始数量（${start}），可能中途使用过。默认不写入负数获取；按 0 处理并继续吗？`,
+            )
+          ) {
+            setFormError('请修正结束数量，或确认按 0 处理后再保存。');
+            return;
+          }
+          payload.solErdaClampZero = true;
+        }
+        payload.solErdaStart = start;
+        payload.solErdaEnd = end;
+      }
     } else {
       payload.monsterKills = null;
     }
@@ -220,9 +322,14 @@ export function HomePage({
       });
       toast(
         activity === 'hunt'
-          ? '本局用时已记下，请继续补充掉落并确认。'
+          ? '本次多次刷怪的汇总已记下，请继续统一补充总掉落与击杀并确认。'
           : '爬塔计时已开始，结束时再填写楼层和掉落。',
       );
+      if (activity === 'hunt') {
+        clearSolErdaStartDraft();
+        setSolErdaEnd('');
+        setSolStartEdited(false);
+      }
       navigate(`/session/${created.id}`);
     } catch (error) {
       setFormError(errorMessage(error));
@@ -238,7 +345,7 @@ export function HomePage({
           <div className="eyebrow">LOCAL RUN LEDGER · Q区记录台</div>
           <h1>把每一局，算清楚。</h1>
           <p>
-            刷怪结束后补录用时、击杀和掉落；爬塔开始时计时，结束时再补层数。每一局最终都回到可比较的均产。
+            多次刷怪结束后统一记录一次总掉落与击杀；爬塔开始时计时，结束时再补层数。用时可选，不再逐局拆记。
           </p>
         </div>
         <div className="hero-seal" aria-hidden="true">
@@ -341,13 +448,55 @@ export function HomePage({
                   {activity === 'hunt' ? 'RECORD A HUNT' : 'START A CLIMB'}
                 </div>
                 <h2>
-                  {activity === 'hunt' ? '记录一局刷怪' : '开始一次爬塔计时'}
+                  {activity === 'hunt' ? '记录多次刷怪汇总' : '开始一次爬塔计时'}
                 </h2>
               </div>
               <div className="start-summary">
-                <span>{activity === 'hunt' ? '刷怪 · 结束后补录' : '爬塔 · 手动计时'}</span>
+                <span>{activity === 'hunt' ? '多次刷怪 · 结束后统一记录一次' : '爬塔 · 手动计时'}</span>
               </div>
             </div>
+            <BattleAnalysisHint />
+            {activity === 'hunt' && (
+              <div className="sol-erda-preflight">
+                <div className="field-label-line">
+                  <span className="field-label">赛前记录：索尔艾尔达碎片起始数量</span>
+                  <small>可选 · 开始刷怪前点一下即可</small>
+                </div>
+                <div className="sol-erda-preflight-row">
+                  <input
+                    aria-label="赛前索尔艾尔达碎片数量"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    placeholder="开始刷怪前的持有数量"
+                    value={preStartInput}
+                    onChange={(event) =>
+                      setPreStartInput(normalizeCountInput(event.target.value))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="button button-quiet"
+                    onClick={() => {
+                      const quantity = parseCountInput(preStartInput);
+                      if (quantity === null) {
+                        setFormError('赛前索尔艾尔达碎片数量必须是非负整数。');
+                        return;
+                      }
+                      writeSolErdaStartDraft(quantity);
+                      setSolStartEdited(false);
+                      setFormError(null);
+                    }}
+                  >
+                    <Icon name="save" size={15} /> 记录为本次起始数量
+                  </button>
+                </div>
+                <p className="helper-text">
+                  {solDraft
+                    ? `已记录 ${solDraft.quantity.toLocaleString('zh-CN')} 个（${formatShortDateTime(solDraft.savedAt)}）；结束后会自动填入“开始前数量”，仍可修正。`
+                    : '开始前记下当前碎片数量，结束后只需填写新数量，本局获取按差值自动推导。'}
+                </p>
+              </div>
+            )}
 
             <div className="form-grid">
               <section className="form-section">
@@ -372,7 +521,7 @@ export function HomePage({
                     </span>
                     <span className="activity-option-copy">
                       <strong>刷怪</strong>
-                      <small>结束后填实际用时 · 击杀与掉落</small>
+                      <small>多次刷怪模式 · 结束后统一记录总掉落 / 击杀 · 无强制用时</small>
                     </span>
                     <span className="radio-mark" />
                   </button>
@@ -461,7 +610,7 @@ export function HomePage({
                   <h3>{activity === 'hunt' ? '用时、击杀与口径' : '计时与口径'}</h3>
                   <p>
                     {activity === 'hunt'
-                      ? '填这次刷怪真正的用时和战斗统计，不是进图前的计划。'
+                      ? '统一填写这一批多次刷怪的总击杀与总掉落；实际用时可选，留空不强制、不设上限。'
                       : '关闭页面计时也会继续，结束后再回到记录页。'}
                   </p>
                 </div>
@@ -470,7 +619,7 @@ export function HomePage({
                   <>
                     <div className="field-group">
                       <div className="field-label-line">
-                        <span className="field-label">实际用时</span>
+                        <span className="field-label">可选实际用时 <small>不强制 · 不设上限 · 留空 = 未记录</small></span>
                       </div>
                       <div className="time-inputs">
                         <label className="input-with-suffix">
@@ -479,13 +628,10 @@ export function HomePage({
                             type="text"
                             inputMode="numeric"
                             autoComplete="off"
-                            maxLength={2}
-                            placeholder="0"
+                            placeholder="可留空"
                             value={durationMinutes}
                             onChange={(event) =>
-                              setDurationMinutes(
-                                event.target.value.replace(/\D/g, '').slice(0, 2),
-                              )
+                              setDurationMinutes(event.target.value.replace(/\D/g, ''))
                             }
                           />
                           <span>分钟</span>
@@ -497,7 +643,7 @@ export function HomePage({
                             inputMode="numeric"
                             autoComplete="off"
                             maxLength={2}
-                            placeholder="00"
+                            placeholder="可留空"
                             value={durationExtraSeconds}
                             onChange={(event) =>
                               setDurationExtraSeconds(
@@ -509,7 +655,8 @@ export function HomePage({
                         </label>
                       </div>
                       <p className="helper-text">
-                        结束时填入即可。这样清包、临时离开等不计入刷怪用时的部分不用被计时器绑住。
+                        多次刷怪结束后，只需统一记录一次总掉落与击杀；可以补填本批合计用时来查看均产，
+                        也可以两栏留空，不再限制 99 分钟或逐局单独记录。
                       </p>
                     </div>
                     <label className="field-block field-kills">
@@ -522,9 +669,51 @@ export function HomePage({
                         autoComplete="off"
                         placeholder="未记录"
                         value={kills}
-                        onChange={(event) => setKills(event.target.value)}
+                        onChange={(event) =>
+                          setKills(normalizeCountInput(event.target.value))
+                        }
                       />
                     </label>
+                    <div className="field-group sol-erda-entry">
+                      <div className="field-label-line">
+                        <span className="field-label">索尔艾尔达碎片（差值推导）</span>
+                        <small>可选 · 非负整数</small>
+                      </div>
+                      <div className="two-column-fields">
+                        <label className="field-block">
+                          <span className="field-label">开始前数量</span>
+                          <input
+                            aria-label="索尔艾尔达碎片开始数量"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            placeholder="开始前持有"
+                            value={solErdaStart}
+                            onChange={(event) => {
+                              setSolStartEdited(true);
+                              setSolErdaStart(normalizeCountInput(event.target.value));
+                            }}
+                          />
+                        </label>
+                        <label className="field-block">
+                          <span className="field-label">结束后数量</span>
+                          <input
+                            aria-label="索尔艾尔达碎片结束数量"
+                            inputMode="numeric"
+                            autoComplete="off"
+                            placeholder="结束后持有"
+                            value={solErdaEnd}
+                            onChange={(event) =>
+                              setSolErdaEnd(normalizeCountInput(event.target.value))
+                            }
+                          />
+                        </label>
+                      </div>
+                      <p className="helper-text">
+                        本局获取 = 结束后数量 − 开始前数量；确认后现有资源同步为结束后数量，
+                        本局统计和均产只计推导获取量。结束小于开始时默认不写入负数，可修正或确认按 0 处理。
+                        {solDraft && ' 开始前数量已从赛前记录预填。'}
+                      </p>
+                    </div>
                   </>
                 )}
 
@@ -594,7 +783,7 @@ export function HomePage({
             <div className="start-foot">
               <div className="start-foot-copy">
                 <span className="start-foot-label">
-                  {activity === 'hunt' ? '本局将记录' : '计时开始后'}
+                  {activity === 'hunt' ? '本批将记录' : '计时开始后'}
                 </span>
                 <span>
                   {activity === 'hunt'
@@ -603,7 +792,9 @@ export function HomePage({
                       }`
                     : '结束后再填写本次楼层与掉落'}
                   <i />
-                  {activity === 'hunt' ? formatClock(huntDuration) : '手动结束'}
+                  {activity === 'hunt'
+                    ? (huntDuration > 0 ? formatClock(huntDuration) : '用时未记录（可选）')
+                    : '手动结束'}
                   <i />
                   {activeLoadout?.name ?? '未选择装备方案'}
                 </span>
@@ -621,7 +812,7 @@ export function HomePage({
                 {submitting
                   ? '正在保存…'
                   : activity === 'hunt'
-                    ? '记下用时，继续补录'
+                    ? '记下本批汇总，继续补录'
                     : '开始计时'}
               </button>
             </div>

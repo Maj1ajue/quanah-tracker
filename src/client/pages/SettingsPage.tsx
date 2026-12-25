@@ -17,6 +17,7 @@ import {
 } from '../decor.ts';
 import { Icon } from '../icons.tsx';
 import { AboutSettings } from '../components/AboutSettings.tsx';
+import { BATTLE_ANALYSIS_HINT_KEY } from '../components/BattleAnalysisHint.tsx';
 import { VersionUpdateSettings } from '../components/VersionUpdateSettings.tsx';
 import { ResourceIcon } from '../components/ResourceIcon.tsx';
 import { Modal, useToast } from '../ui.tsx';
@@ -74,6 +75,9 @@ export function SettingsPage({ catalog, refreshCatalog }: Props) {
     readCountdownPreferences,
   );
   const [decorEnabled, setDecorEnabled] = useState(readDecorEnabled);
+  const [battleHintEnabled, setBattleHintEnabled] = useState(
+    () => localStorage.getItem(BATTLE_ANALYSIS_HINT_KEY) !== '1',
+  );
   const [resetOpen, setResetOpen] = useState(false);
   const [resetWord, setResetWord] = useState('');
   const [resetting, setResetting] = useState(false);
@@ -212,6 +216,17 @@ export function SettingsPage({ catalog, refreshCatalog }: Props) {
     saveDecorEnabled(enabled);
   }
 
+  function changeBattleHint(enabled: boolean) {
+    setBattleHintEnabled(enabled);
+    try {
+      if (enabled) localStorage.removeItem(BATTLE_ANALYSIS_HINT_KEY);
+      else localStorage.setItem(BATTLE_ANALYSIS_HINT_KEY, '1');
+    } catch {
+      // 本地存储不可用时仅保留本次页面状态。
+    }
+    window.dispatchEvent(new StorageEvent('storage', { key: BATTLE_ANALYSIS_HINT_KEY }));
+  }
+
   function openResetDialog() {
     setResetWord('');
     setResetError(null);
@@ -278,7 +293,7 @@ export function SettingsPage({ catalog, refreshCatalog }: Props) {
         !parsed ||
         typeof parsed !== 'object' ||
         (parsed as Partial<BackupFile>).format !== 'gmsrq-backup' ||
-    ![1, 2, 3, 4].includes(Number((parsed as Partial<BackupFile>).version)) ||
+        ![1, 2, 3, 4, 5, 6, 7].includes(Number((parsed as Partial<BackupFile>).version)) ||
         !(parsed as Partial<BackupFile>).data
       ) {
         throw new Error('这不是受支持的 Quanah Tracker 备份文件。');
@@ -421,7 +436,7 @@ export function SettingsPage({ catalog, refreshCatalog }: Props) {
             </div>
             <div>
               <dt>版本</dt>
-              <dd>Quanah Tracker {health?.version ?? '1.4.0'}</dd>
+              <dd>Quanah Tracker {health?.version ?? '1.5.0'}</dd>
             </div>
             <div>
               <dt>联网</dt>
@@ -615,6 +630,21 @@ export function SettingsPage({ catalog, refreshCatalog }: Props) {
             <strong>{decorEnabled ? '当前：装饰模式' : '当前：简洁模式'}</strong>
             <small>
               只保存在本机浏览器；关闭后会立即隐藏装饰，不影响数据、统计或计时。
+            </small>
+          </span>
+        </label>
+        <label className="toggle-line">
+          <input
+            type="checkbox"
+            aria-label="显示 Battle Analysis F9 提示"
+            checked={battleHintEnabled}
+            onChange={(event) => changeBattleHint(event.target.checked)}
+          />
+          <span>
+            <strong>{battleHintEnabled ? 'Battle Analysis 提示：已开启' : 'Battle Analysis 提示：已关闭'}</strong>
+            <small>
+              默认开启：在刷怪录入区与爬塔开始计时按钮附近显示 F9 轻量提示条，不阻塞操作。
+              只保存在本机浏览器，不写入数据库或备份。
             </small>
           </span>
         </label>

@@ -6,7 +6,7 @@ interface SceneOption {
 
 export const LAST_SCENE_STORAGE_KEY = 'quanah-craze.last-scene-id';
 
-/** 只记住当前有效的场景；首次或失效时回到 1-1。 */
+/** 只记住当前有效的场景；首次或失效时默认选中 3-3，仍可随时改选。 */
 export function readLastSceneId(scenes: SceneOption[]): string {
   const active = scenes.filter((scene) => scene.active);
   let stored: string | null = null;
@@ -16,7 +16,12 @@ export function readLastSceneId(scenes: SceneOption[]): string {
     stored = null;
   }
   if (stored && active.some((scene) => scene.id === stored)) return stored;
-  return active.find((scene) => scene.name === '1-1')?.id ?? active[0]?.id ?? '';
+  return (
+    active.find((scene) => scene.name === '3-3')?.id ??
+    active.find((scene) => scene.name === '1-1')?.id ??
+    active[0]?.id ??
+    ''
+  );
 }
 
 export function rememberSceneId(sceneId: string): void {

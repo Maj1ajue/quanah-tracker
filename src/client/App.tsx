@@ -159,7 +159,7 @@ export function App() {
         </div>
         <div className="sidebar-foot">
           <span>GMS QUANAH WORLD</span>
-          <span>v1.4</span>
+          <span>v1.5</span>
         </div>
       </aside>
 
